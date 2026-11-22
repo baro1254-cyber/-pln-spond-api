@@ -224,6 +224,15 @@ async def health():
     return {"status": "ok", "service": "pln-spond-api"}
 
 
+
+
+@app.get("/connection")
+async def connection(x_pln_token: str | None = Header(default=None)):
+    """Returns the configured Spond login identifier, never its password."""
+    require_token(x_pln_token)
+    return {"username": SPOND_USERNAME}
+
+
 @app.get("/groups")
 async def groups(x_pln_token: str | None = Header(default=None)):
     require_token(x_pln_token)
