@@ -159,9 +159,8 @@ async def cached_request(key: str, ttl: int, method: str, *args: Any, **kwargs: 
                 await client.get_groups()
             elif method == "get_events":
                 # The library keeps only one event-list cache on the client,
-                # regardless of group/filter. Clear it before fetching, and
-                # explicitly request scheduled events plus a large result set;
-                # otherwise the library defaults can omit future events.
+                # regardless of group/filter. Clear it to avoid returning a
+                # list previously fetched for a different query.
                 client.events = None
             elif method == "get_event":
                 # get_event() is a lookup in the cached list, not a direct
@@ -224,15 +223,6 @@ async def health():
     return {"status": "ok", "service": "pln-spond-api"}
 
 
-
-
-@app.get("/connection")
-async def connection(x_pln_token: str | None = Header(default=None)):
-    """Returns the configured Spond login identifier, never its password."""
-    require_token(x_pln_token)
-    return {"username": SPOND_USERNAME}
-
-
 @app.get("/groups")
 async def groups(x_pln_token: str | None = Header(default=None)):
     require_token(x_pln_token)
@@ -254,15 +244,11 @@ async def events(
     require_token(x_pln_token)
     try:
         cache_key = f"events:{group_id or 'all'}"
-        # Always include scheduled events and raise the upstream cap. The
-        # default Spond-library query can return only a partial calendar.
-        event_args = {"include_scheduled": True, "max_events": 500}
         if group_id:
-            event_args["group_id"] = group_id
-        data = await cached_request(cache_key, CACHE_TTL_EVENTS, "get_events", **event_args)
-        items = data or []
-        logger.info("Pobrano %s wydarzeń Spond (group_id=%s).", len(items), group_id or "all")
-        return {"items": items}
+            data = await cached_request(cache_key, CACHE_TTL_EVENTS, "get_events", group_id=group_id)
+        else:
+            data = await cached_request(cache_key, CACHE_TTL_EVENTS, "get_events")
+        return {"items": data or []}
     except HTTPException:
         raise
     except Exception as exc:
@@ -286,28 +272,6 @@ async def members(
         raise HTTPException(status_code=502, detail=f"Błąd Spond: {type(exc).__name__}. Szczegóły w logach Render.") from exc
 
 
-def _find_event_by_id(payload: Any, event_id: str, depth: int = 0) -> dict[str, Any] | None:
-    """Find an event in the complete Spond event response without relying on
-    the optional get_event() convenience method of a particular library version."""
-    if depth > 12:
-        return None
-    if isinstance(payload, dict):
-        if str(payload.get("id", "")) == event_id and any(
-            key in payload for key in ("heading", "startTimestamp", "recipients", "responses", "type")
-        ):
-            return payload
-        for value in payload.values():
-            found = _find_event_by_id(value, event_id, depth + 1)
-            if found is not None:
-                return found
-    elif isinstance(payload, list):
-        for value in payload:
-            found = _find_event_by_id(value, event_id, depth + 1)
-            if found is not None:
-                return found
-    return None
-
-
 @app.get("/attendance")
 async def attendance(
     x_pln_token: str | None = Header(default=None),
@@ -315,48 +279,10 @@ async def attendance(
 ):
     require_token(x_pln_token)
     try:
-        # get_event() is only a convenience lookup against an internal cache and
-        # is absent/behaves differently in some spond package versions. Fetch
-        # the event list through the same supported method as /events, then
-        # locate the exact event ID. This preserves the complete responses and
-        # member objects returned by Spond instead of producing HTTP 502.
-        events_data = await cached_request(
-            f"attendance-source:{event_id}", CACHE_TTL_ATTENDANCE,
-            "get_events", include_scheduled=True, max_events=500,
-        )
-        event = _find_event_by_id(events_data, event_id)
-        if event is None:
-            raise HTTPException(status_code=404, detail="Nie znaleziono wydarzenia w danych zwróconych przez Spond.")
+        event = await cached_request(f"attendance:{event_id}", CACHE_TTL_ATTENDANCE, "get_event", event_id)
         return {"item": event}
     except HTTPException:
         raise
     except Exception as exc:
-        logger.exception("Błąd w GET /attendance dla event_id=%s.", event_id)
+        logger.exception("Błąd w GET /attendance.")
         raise HTTPException(status_code=502, detail=f"Błąd Spond: {type(exc).__name__}. Szczegóły w logach Render.") from exc
-
-@app.post("/response")
-async def change_response(
-    payload: dict[str, Any],
-    x_pln_token: str | None = Header(default=None),
-):
-    """Change one Spond member's response; WordPress enforces PLN roles."""
-    require_token(x_pln_token)
-    event_id = str(payload.get("event_id", "")).strip()
-    member_id = str(payload.get("member_id", "")).strip()
-    accepted = payload.get("accepted")
-    if not event_id or not member_id or not isinstance(accepted, bool):
-        raise HTTPException(status_code=400, detail="Wymagane: event_id, member_id i accepted (boolean).")
-    try:
-        result = await spond_request(
-            "change_response", event_id, member_id, {"accepted": "true" if accepted else "false"}
-        )
-        async with _cache_lock:
-            _cache.pop(f"attendance:{event_id}", None)
-            _cache.pop(f"attendance-source:{event_id}", None)
-            _cache.pop(f"events:{payload.get('group_id') or 'all'}", None)
-        return {"ok": True, "item": result}
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.exception("Błąd podczas zmiany odpowiedzi Spond.")
-        raise HTTPException(status_code=502, detail=f"Nie udało się zmienić odpowiedzi Spond: {type(exc).__name__}.") from exc
