@@ -1,7 +1,11 @@
+import asyncio
 import logging
 import os
 import secrets
+import time
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Query
@@ -17,18 +21,22 @@ PLN_API_TOKEN = os.getenv("PLN_API_TOKEN", "")
 SPOND_USERNAME = os.getenv("SPOND_USERNAME", "")
 SPOND_PASSWORD = os.getenv("SPOND_PASSWORD", "")
 
+# One authenticated Spond client per Render worker. The library keeps its
+# bearer token on the client instance, so recreating it for every request
+# causes unnecessary logins and can trigger Spond's HTTP 429 rate limit.
+_spond_client: Any | None = None
+_spond_lock = asyncio.Lock()
+_cache_lock = asyncio.Lock()
+_cache: dict[str, tuple[float, Any]] = {}
+_rate_limited_until = 0.0
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    yield
-
-
-app = FastAPI(
-    title="PLN Spond API",
-    description="Prywatny most API pomiędzy WordPress PLN a kontem Spond.",
-    version="0.1.2",
-    lifespan=lifespan,
-)
+# Cache lifetimes in seconds. The API is read-only, so short-lived caching
+# reduces upstream traffic while keeping attendance reasonably fresh.
+CACHE_TTL_GROUPS = 300
+CACHE_TTL_EVENTS = 60
+CACHE_TTL_MEMBERS = 180
+CACHE_TTL_ATTENDANCE = 20
+DEFAULT_RATE_LIMIT_COOLDOWN = 60
 
 
 def require_token(x_pln_token: str | None) -> None:
@@ -46,21 +54,163 @@ def require_spond_credentials() -> None:
         )
 
 
-async def spond_request(method: str, *args: Any, **kwargs: Any):
-    """Wykonuje pojedyncze żądanie Spond i zawsze zamyka sesję HTTP."""
+def _exception_status(exc: Exception) -> int | None:
+    status = getattr(exc, "status", None)
+    if status is None:
+        status = getattr(exc, "status_code", None)
+    return status if isinstance(status, int) else None
+
+
+def _retry_after_seconds(exc: Exception) -> int:
+    headers = getattr(exc, "headers", None) or {}
+    value = headers.get("Retry-After") or headers.get("retry-after")
+    if value:
+        try:
+            return max(1, min(int(value), 900))
+        except (TypeError, ValueError):
+            try:
+                retry_at = parsedate_to_datetime(value)
+                if retry_at.tzinfo is None:
+                    retry_at = retry_at.replace(tzinfo=timezone.utc)
+                return max(1, min(int((retry_at - datetime.now(timezone.utc)).total_seconds()), 900))
+            except Exception:
+                pass
+    return DEFAULT_RATE_LIMIT_COOLDOWN
+
+
+def _check_rate_limit_cooldown() -> None:
+    remaining = int(_rate_limited_until - time.monotonic())
+    if remaining > 0:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Spond ograniczył liczbę żądań. Spróbuj ponownie za około {remaining} s.",
+            headers={"Retry-After": str(remaining)},
+        )
+
+
+async def _get_client():
+    global _spond_client
     require_spond_credentials()
-    client = spond.Spond(username=SPOND_USERNAME, password=SPOND_PASSWORD)
-    try:
-        # get_event() looks up an event in the client's cached event list.
-        # Populate that cache first so this endpoint works on a fresh client.
-        if method == "get_event":
-            await client.get_events(include_scheduled=True, max_events=500)
-        fn = getattr(client, method)
-        return await fn(*args, **kwargs)
-    finally:
-        session = getattr(client, "clientsession", None)
+    if _spond_client is None or getattr(_spond_client, "clientsession", None) is None or _spond_client.clientsession.closed:
+        _spond_client = spond.Spond(username=SPOND_USERNAME, password=SPOND_PASSWORD)
+        logger.info("Utworzono współdzieloną sesję klienta Spond.")
+    return _spond_client
+
+
+async def spond_request(method: str, *args: Any, **kwargs: Any):
+    """Run an upstream request using one persistent, serialized Spond client."""
+    global _rate_limited_until, _spond_client
+    async with _spond_lock:
+        _check_rate_limit_cooldown()
+        client = await _get_client()
+        try:
+            # get_event() resolves an event from the client's event cache.
+            if method == "get_event":
+                if not client.events:
+                    await client.get_events(include_scheduled=True, max_events=500)
+            fn = getattr(client, method)
+            return await fn(*args, **kwargs)
+        except Exception as exc:
+            status = _exception_status(exc)
+            # aiohttp ContentTypeError from Spond's login response can carry
+            # status=429 even though the body is HTML rather than JSON.
+            if status == 429 or "429" in str(exc):
+                cooldown = _retry_after_seconds(exc)
+                _rate_limited_until = time.monotonic() + cooldown
+                logger.warning(
+                    "Spond zwrócił HTTP 429. Wstrzymuję kolejne żądania na %s s; bez automatycznych ponowień.",
+                    cooldown,
+                )
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"Spond ograniczył liczbę żądań. API PLN wstrzymało kolejne próby na {cooldown} s.",
+                    headers={"Retry-After": str(cooldown)},
+                ) from exc
+            # If authentication is rejected, discard the token/client so the
+            # next request can create a clean session. Do not retry in-place.
+            if status in (401, 403):
+                logger.warning("Spond odrzucił autoryzację (HTTP %s); resetuję klienta.", status)
+                session = getattr(client, "clientsession", None)
+                if session is not None and not session.closed:
+                    await session.close()
+                _spond_client = None
+            raise
+
+
+async def cached_request(key: str, ttl: int, method: str, *args: Any, **kwargs: Any):
+    now = time.monotonic()
+    async with _cache_lock:
+        cached = _cache.get(key)
+        if cached and cached[0] > now:
+            return cached[1]
+
+    # Serialize cache misses through the Spond client lock. Recheck after
+    # acquiring it so concurrent requests do not all fetch the same resource.
+    async with _spond_lock:
+        now = time.monotonic()
+        async with _cache_lock:
+            cached = _cache.get(key)
+            if cached and cached[0] > now:
+                return cached[1]
+        _check_rate_limit_cooldown()
+        client = await _get_client()
+        try:
+            if method == "get_group" and not client.groups:
+                await client.get_groups()
+            elif method == "get_events":
+                # The library keeps only one event-list cache on the client,
+                # regardless of group/filter. Clear it to avoid returning a
+                # list previously fetched for a different query.
+                client.events = None
+            elif method == "get_event":
+                # get_event() is a lookup in the cached list, not a direct
+                # API fetch. Refresh the list on an attendance-cache miss.
+                client.events = None
+                await client.get_events(include_scheduled=True, max_events=500)
+            result = await getattr(client, method)(*args, **kwargs)
+        except Exception as exc:
+            status = _exception_status(exc)
+            if status == 429 or "429" in str(exc):
+                global _rate_limited_until
+                cooldown = _retry_after_seconds(exc)
+                _rate_limited_until = time.monotonic() + cooldown
+                logger.warning("Spond HTTP 429; chłodzenie przez %s s.", cooldown)
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"Spond ograniczył liczbę żądań. Spróbuj ponownie za {cooldown} s.",
+                    headers={"Retry-After": str(cooldown)},
+                ) from exc
+            if status in (401, 403):
+                global _spond_client
+                logger.warning("Spond odrzucił autoryzację (HTTP %s); resetuję klienta.", status)
+                session = getattr(client, "clientsession", None)
+                if session is not None and not session.closed:
+                    await session.close()
+                _spond_client = None
+            raise
+        async with _cache_lock:
+            _cache[key] = (time.monotonic() + ttl, result)
+        return result
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    yield
+    global _spond_client
+    if _spond_client is not None:
+        session = getattr(_spond_client, "clientsession", None)
         if session is not None and not session.closed:
             await session.close()
+        _spond_client = None
+        logger.info("Zamknięto współdzieloną sesję klienta Spond.")
+
+
+app = FastAPI(
+    title="PLN Spond API",
+    description="Prywatny most API pomiędzy WordPress PLN a kontem Spond.",
+    version="0.1.3",
+    lifespan=lifespan,
+)
 
 
 @app.get("/")
@@ -77,16 +227,13 @@ async def health():
 async def groups(x_pln_token: str | None = Header(default=None)):
     require_token(x_pln_token)
     try:
-        data = await spond_request("get_groups")
+        data = await cached_request("groups", CACHE_TTL_GROUPS, "get_groups")
         return {"items": data or []}
     except HTTPException:
         raise
     except Exception as exc:
-        logger.exception("Błąd w GET /groups — szczegóły wyjątku poniżej.")
-        raise HTTPException(
-            status_code=502,
-            detail=f"Błąd Spond: {type(exc).__name__}. Szczegóły zapisano w logach Render.",
-        ) from exc
+        logger.exception("Błąd w GET /groups.")
+        raise HTTPException(status_code=502, detail=f"Błąd Spond: {type(exc).__name__}. Szczegóły w logach Render.") from exc
 
 
 @app.get("/events")
@@ -96,19 +243,17 @@ async def events(
 ):
     require_token(x_pln_token)
     try:
+        cache_key = f"events:{group_id or 'all'}"
         if group_id:
-            data = await spond_request("get_events", group_id=group_id)
+            data = await cached_request(cache_key, CACHE_TTL_EVENTS, "get_events", group_id=group_id)
         else:
-            data = await spond_request("get_events")
+            data = await cached_request(cache_key, CACHE_TTL_EVENTS, "get_events")
         return {"items": data or []}
     except HTTPException:
         raise
     except Exception as exc:
-        logger.exception("Błąd w GET /events — szczegóły wyjątku poniżej.")
-        raise HTTPException(
-            status_code=502,
-            detail=f"Błąd Spond: {type(exc).__name__}. Szczegóły zapisano w logach Render.",
-        ) from exc
+        logger.exception("Błąd w GET /events.")
+        raise HTTPException(status_code=502, detail=f"Błąd Spond: {type(exc).__name__}. Szczegóły w logach Render.") from exc
 
 
 @app.get("/members")
@@ -118,16 +263,13 @@ async def members(
 ):
     require_token(x_pln_token)
     try:
-        group = await spond_request("get_group", group_id)
+        group = await cached_request(f"group:{group_id}", CACHE_TTL_MEMBERS, "get_group", group_id)
         return {"items": group.get("members", []) if isinstance(group, dict) else []}
     except HTTPException:
         raise
     except Exception as exc:
-        logger.exception("Błąd w GET /members — szczegóły wyjątku poniżej.")
-        raise HTTPException(
-            status_code=502,
-            detail=f"Błąd Spond: {type(exc).__name__}. Szczegóły zapisano w logach Render.",
-        ) from exc
+        logger.exception("Błąd w GET /members.")
+        raise HTTPException(status_code=502, detail=f"Błąd Spond: {type(exc).__name__}. Szczegóły w logach Render.") from exc
 
 
 @app.get("/attendance")
@@ -137,13 +279,10 @@ async def attendance(
 ):
     require_token(x_pln_token)
     try:
-        event = await spond_request("get_event", event_id)
+        event = await cached_request(f"attendance:{event_id}", CACHE_TTL_ATTENDANCE, "get_event", event_id)
         return {"item": event}
     except HTTPException:
         raise
     except Exception as exc:
-        logger.exception("Błąd w GET /attendance — szczegóły wyjątku poniżej.")
-        raise HTTPException(
-            status_code=502,
-            detail=f"Błąd Spond: {type(exc).__name__}. Szczegóły zapisano w logach Render.",
-        ) from exc
+        logger.exception("Błąd w GET /attendance.")
+        raise HTTPException(status_code=502, detail=f"Błąd Spond: {type(exc).__name__}. Szczegóły w logach Render.") from exc
