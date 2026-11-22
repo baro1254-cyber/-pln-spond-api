@@ -137,6 +137,45 @@ async def spond_request(method: str, *args: Any, **kwargs: Any):
             raise
 
 
+async def fetch_event_direct(client: Any, event_id: str) -> Any:
+    """Pobierz wydarzenie bezpośrednio po ID, bez wyszukiwania w client.events."""
+    if not event_id:
+        raise HTTPException(status_code=400, detail="Brak event_id.")
+
+    # Zapewnij uwierzytelnienie klienta; pobrana lista nie jest źródłem
+    # szczegółów wydarzenia, bo może nie zawierać danego ID.
+    await client.get_events(include_scheduled=True, max_events=500)
+
+    url = f"{client.api_url}sponds/{event_id}"
+    async with client.clientsession.get(
+        url,
+        headers=client.auth_headers,
+        params={"includeComments": "true"},
+    ) as response:
+        if response.status == 404:
+            raise HTTPException(
+                status_code=404,
+                detail=(
+                    "Spond nie udostępnia tego wydarzenia kontu API. "
+                    "Może ono nie istnieć albo konto nie ma do niego dostępu."
+                ),
+            )
+        if response.status == 429:
+            retry_after = response.headers.get("Retry-After", "60")
+            raise HTTPException(
+                status_code=429,
+                detail="Spond ograniczył liczbę żądań. Spróbuj ponownie później.",
+                headers={"Retry-After": str(retry_after)},
+            )
+        if not response.ok:
+            body = await response.text()
+            raise HTTPException(
+                status_code=response.status if 400 <= response.status < 500 else 502,
+                detail=f"Spond zwrócił błąd HTTP {response.status}: {body[:300]}",
+            )
+        return await response.json()
+
+
 async def cached_request(key: str, ttl: int, method: str, *args: Any, **kwargs: Any):
     now = time.monotonic()
     async with _cache_lock:
@@ -162,12 +201,14 @@ async def cached_request(key: str, ttl: int, method: str, *args: Any, **kwargs: 
                 # regardless of group/filter. Clear it to avoid returning a
                 # list previously fetched for a different query.
                 client.events = None
-            elif method == "get_event":
-                # get_event() is a lookup in the cached list, not a direct
-                # API fetch. Refresh the list on an attendance-cache miss.
-                client.events = None
-                await client.get_events(include_scheduled=True, max_events=500)
-            result = await getattr(client, method)(*args, **kwargs)
+            if method == "get_event":
+                # W starszej wersji biblioteki get_event() szuka tylko w cache
+                # client.events i rzuca KeyError, gdy nie ma tam danego wydarzenia.
+                result = await fetch_event_direct(client, str(args[0]))
+            else:
+                result = await getattr(client, method)(*args, **kwargs)
+        except HTTPException:
+            raise
         except Exception as exc:
             status = _exception_status(exc)
             if status == 429 or "429" in str(exc):
@@ -208,7 +249,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="PLN Spond API",
     description="Prywatny most API pomiędzy WordPress PLN a kontem Spond.",
-    version="0.1.3",
+    version="0.1.4",
     lifespan=lifespan,
 )
 
