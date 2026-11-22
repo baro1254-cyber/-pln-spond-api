@@ -286,6 +286,28 @@ async def members(
         raise HTTPException(status_code=502, detail=f"Błąd Spond: {type(exc).__name__}. Szczegóły w logach Render.") from exc
 
 
+def _find_event_by_id(payload: Any, event_id: str, depth: int = 0) -> dict[str, Any] | None:
+    """Find an event in the complete Spond event response without relying on
+    the optional get_event() convenience method of a particular library version."""
+    if depth > 12:
+        return None
+    if isinstance(payload, dict):
+        if str(payload.get("id", "")) == event_id and any(
+            key in payload for key in ("heading", "startTimestamp", "recipients", "responses", "type")
+        ):
+            return payload
+        for value in payload.values():
+            found = _find_event_by_id(value, event_id, depth + 1)
+            if found is not None:
+                return found
+    elif isinstance(payload, list):
+        for value in payload:
+            found = _find_event_by_id(value, event_id, depth + 1)
+            if found is not None:
+                return found
+    return None
+
+
 @app.get("/attendance")
 async def attendance(
     x_pln_token: str | None = Header(default=None),
@@ -293,12 +315,23 @@ async def attendance(
 ):
     require_token(x_pln_token)
     try:
-        event = await cached_request(f"attendance:{event_id}", CACHE_TTL_ATTENDANCE, "get_event", event_id)
+        # get_event() is only a convenience lookup against an internal cache and
+        # is absent/behaves differently in some spond package versions. Fetch
+        # the event list through the same supported method as /events, then
+        # locate the exact event ID. This preserves the complete responses and
+        # member objects returned by Spond instead of producing HTTP 502.
+        events_data = await cached_request(
+            f"attendance-source:{event_id}", CACHE_TTL_ATTENDANCE,
+            "get_events", include_scheduled=True, max_events=500,
+        )
+        event = _find_event_by_id(events_data, event_id)
+        if event is None:
+            raise HTTPException(status_code=404, detail="Nie znaleziono wydarzenia w danych zwróconych przez Spond.")
         return {"item": event}
     except HTTPException:
         raise
     except Exception as exc:
-        logger.exception("Błąd w GET /attendance.")
+        logger.exception("Błąd w GET /attendance dla event_id=%s.", event_id)
         raise HTTPException(status_code=502, detail=f"Błąd Spond: {type(exc).__name__}. Szczegóły w logach Render.") from exc
 
 @app.post("/response")
@@ -319,6 +352,7 @@ async def change_response(
         )
         async with _cache_lock:
             _cache.pop(f"attendance:{event_id}", None)
+            _cache.pop(f"attendance-source:{event_id}", None)
             _cache.pop(f"events:{payload.get('group_id') or 'all'}", None)
         return {"ok": True, "item": result}
     except HTTPException:
