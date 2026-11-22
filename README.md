@@ -1,0 +1,40 @@
+# PLN Spond API
+
+Prywatny, eksperymentalny most API pomiędzy WordPress PLN (InfinityFree) a Spond.
+
+## Ważne
+- Biblioteka `spond` jest nieoficjalna. Spond może zmienić swoje API, a integracja przestać działać.
+- Konto Spond z włączonym 2FA może nie zalogować się przez tę bibliotekę (obecnie brak obsługi TOTP).
+- Nie commituj `.env`, haseł ani tokenów.
+- Najpierw wdroż usługę i sprawdź `/health`. Dopiero potem dodaj dane Spond w Render Environment.
+
+## Deploy na Render
+1. Utwórz prywatne repozytorium GitHub o nazwie `pln-spond-api`.
+2. Wgraj do repozytorium wszystkie pliki z tego folderu (bez `.env`; plik `.env.example` jest bezpiecznym szablonem).
+3. W Render wybierz **New + -> Blueprint**, połącz GitHub i wybierz repozytorium `pln-spond-api`.
+4. Render wykryje `render.yaml`. Zatwierdź utworzenie usługi `pln-spond-api` na planie Free.
+5. Po udanym deployu otwórz adres `https://NAZWA-USLUGI.onrender.com/health`. Powinien zwrócić JSON ze statusem `ok`.
+6. W Render otwórz usługę -> **Environment** -> **Add Environment Variable** i dodaj:
+   - `PLN_API_TOKEN` – długi losowy sekret, który sam wygenerujesz.
+   - `SPOND_USERNAME` – e-mail konta Spond.
+   - `SPOND_PASSWORD` – hasło konta Spond.
+7. Zapisz zmiany i wykonaj redeploy, jeśli Render o to poprosi.
+
+## Endpointy
+Wszystkie poza `/` i `/health` wymagają nagłówka `X-PLN-Token` z wartością `PLN_API_TOKEN`.
+- `GET /health` – test działania, bez danych wrażliwych.
+- `GET /groups` – grupy Spond.
+- `GET /events` – wydarzenia; opcjonalnie `?group_id=...`.
+- `GET /members?group_id=...` – członkowie wskazanej grupy.
+- `GET /attendance?event_id=...` – szczegóły wydarzenia i dostępne dane odpowiedzi.
+
+## Testowanie
+W Render po wdrożeniu możesz otworzyć `/docs`. Wybierz endpoint, kliknij **Try it out**, wpisz wymagane parametry i dodaj nagłówek `X-PLN-Token`.
+
+## Bezpieczeństwo
+- Hasło Spond i token API trzymaj wyłącznie w Render Environment oraz w bezpiecznej konfiguracji po stronie WordPressa.
+- Nie umieszczaj sekretów w JavaScript, repozytorium ani publicznych plikach.
+- Przed podłączeniem do publicznego panelu PLN dodamy po stronie WordPressa autoryzację administratora/kapitana i walidację uprawnień.
+
+## Ograniczenia bezpłatnego Render
+Darmowy Web Service zasypia po 15 minutach bezczynności, a pierwsze żądanie po uśpieniu może czekać na uruchomienie. Render zastrzega, że zasoby Free są do testów i projektów hobbystycznych, nie do krytycznej produkcji. Darmowa usługa może być restartowana i ma limity użycia.
