@@ -159,8 +159,9 @@ async def cached_request(key: str, ttl: int, method: str, *args: Any, **kwargs: 
                 await client.get_groups()
             elif method == "get_events":
                 # The library keeps only one event-list cache on the client,
-                # regardless of group/filter. Clear it to avoid returning a
-                # list previously fetched for a different query.
+                # regardless of group/filter. Clear it before fetching, and
+                # explicitly request scheduled events plus a large result set;
+                # otherwise the library defaults can omit future events.
                 client.events = None
             elif method == "get_event":
                 # get_event() is a lookup in the cached list, not a direct
@@ -244,11 +245,15 @@ async def events(
     require_token(x_pln_token)
     try:
         cache_key = f"events:{group_id or 'all'}"
+        # Always include scheduled events and raise the upstream cap. The
+        # default Spond-library query can return only a partial calendar.
+        event_args = {"include_scheduled": True, "max_events": 500}
         if group_id:
-            data = await cached_request(cache_key, CACHE_TTL_EVENTS, "get_events", group_id=group_id)
-        else:
-            data = await cached_request(cache_key, CACHE_TTL_EVENTS, "get_events")
-        return {"items": data or []}
+            event_args["group_id"] = group_id
+        data = await cached_request(cache_key, CACHE_TTL_EVENTS, "get_events", **event_args)
+        items = data or []
+        logger.info("Pobrano %s wydarzeń Spond (group_id=%s).", len(items), group_id or "all")
+        return {"items": items}
     except HTTPException:
         raise
     except Exception as exc:
