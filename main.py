@@ -286,3 +286,29 @@ async def attendance(
     except Exception as exc:
         logger.exception("Błąd w GET /attendance.")
         raise HTTPException(status_code=502, detail=f"Błąd Spond: {type(exc).__name__}. Szczegóły w logach Render.") from exc
+
+@app.post("/response")
+async def change_response(
+    payload: dict[str, Any],
+    x_pln_token: str | None = Header(default=None),
+):
+    """Change one Spond member's response; WordPress enforces PLN roles."""
+    require_token(x_pln_token)
+    event_id = str(payload.get("event_id", "")).strip()
+    member_id = str(payload.get("member_id", "")).strip()
+    accepted = payload.get("accepted")
+    if not event_id or not member_id or not isinstance(accepted, bool):
+        raise HTTPException(status_code=400, detail="Wymagane: event_id, member_id i accepted (boolean).")
+    try:
+        result = await spond_request(
+            "change_response", event_id, member_id, {"accepted": "true" if accepted else "false"}
+        )
+        async with _cache_lock:
+            _cache.pop(f"attendance:{event_id}", None)
+            _cache.pop(f"events:{payload.get('group_id') or 'all'}", None)
+        return {"ok": True, "item": result}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Błąd podczas zmiany odpowiedzi Spond.")
+        raise HTTPException(status_code=502, detail=f"Nie udało się zmienić odpowiedzi Spond: {type(exc).__name__}.") from exc
