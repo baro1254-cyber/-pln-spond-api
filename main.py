@@ -1,3 +1,4 @@
+import logging
 import os
 import secrets
 from contextlib import asynccontextmanager
@@ -5,6 +6,12 @@ from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Query
 from spond import spond
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s [PLN-SPOND] %(message)s",
+)
+logger = logging.getLogger("pln_spond_api")
 
 PLN_API_TOKEN = os.getenv("PLN_API_TOKEN", "")
 SPOND_USERNAME = os.getenv("SPOND_USERNAME", "")
@@ -19,7 +26,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="PLN Spond API",
     description="Prywatny most API pomiędzy WordPress PLN a kontem Spond.",
-    version="0.1.1",
+    version="0.1.2",
     lifespan=lifespan,
 )
 
@@ -75,7 +82,11 @@ async def groups(x_pln_token: str | None = Header(default=None)):
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Błąd Spond: {type(exc).__name__}") from exc
+        logger.exception("Błąd w GET /groups — szczegóły wyjątku poniżej.")
+        raise HTTPException(
+            status_code=502,
+            detail=f"Błąd Spond: {type(exc).__name__}. Szczegóły zapisano w logach Render.",
+        ) from exc
 
 
 @app.get("/events")
@@ -93,7 +104,11 @@ async def events(
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Błąd Spond: {type(exc).__name__}") from exc
+        logger.exception("Błąd w GET /events — szczegóły wyjątku poniżej.")
+        raise HTTPException(
+            status_code=502,
+            detail=f"Błąd Spond: {type(exc).__name__}. Szczegóły zapisano w logach Render.",
+        ) from exc
 
 
 @app.get("/members")
@@ -108,7 +123,11 @@ async def members(
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Błąd Spond: {type(exc).__name__}") from exc
+        logger.exception("Błąd w GET /members — szczegóły wyjątku poniżej.")
+        raise HTTPException(
+            status_code=502,
+            detail=f"Błąd Spond: {type(exc).__name__}. Szczegóły zapisano w logach Render.",
+        ) from exc
 
 
 @app.get("/attendance")
@@ -123,4 +142,8 @@ async def attendance(
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Błąd Spond: {type(exc).__name__}") from exc
+        logger.exception("Błąd w GET /attendance — szczegóły wyjątku poniżej.")
+        raise HTTPException(
+            status_code=502,
+            detail=f"Błąd Spond: {type(exc).__name__}. Szczegóły zapisano w logach Render.",
+        ) from exc
