@@ -1,5 +1,5 @@
 
-fastapi>=0.115,<1
-uvicorn[standard]>=0.30,<1
-spond
-aiohttp>=3.14.3
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.30,<1.0
+spond>=1.2.1,<2.0
+aiohttp>=3.14.3,<4.0
