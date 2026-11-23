@@ -36,6 +36,7 @@ CACHE_TTL_GROUPS = 300
 CACHE_TTL_EVENTS = 60
 CACHE_TTL_MEMBERS = 180
 CACHE_TTL_ATTENDANCE = 20
+CACHE_TTL_POSTS = 120
 DEFAULT_RATE_LIMIT_COOLDOWN = 60
 
 
@@ -108,6 +109,10 @@ async def spond_request(method: str, *args: Any, **kwargs: Any):
             if method == "get_event":
                 if not client.events:
                     await client.get_events(include_scheduled=True, max_events=500)
+            if method == "get_posts":
+                # Biblioteka Spond przechowuje ostatnią listę postów w kliencie.
+                # Czyścimy ją przed pobraniem, aby filtr grupy nie użył starego wyniku.
+                client.posts = None
             fn = getattr(client, method)
             return await fn(*args, **kwargs)
         except Exception as exc:
@@ -201,10 +206,35 @@ async def cached_request(key: str, ttl: int, method: str, *args: Any, **kwargs: 
                 # regardless of group/filter. Clear it to avoid returning a
                 # list previously fetched for a different query.
                 client.events = None
+            elif method == "get_posts":
+                # Posts are also cached on the client without group scoping.
+                if hasattr(client, "posts"):
+                    client.posts = None
             if method == "get_event":
                 # W starszej wersji biblioteki get_event() szuka tylko w cache
-                # client.events i rzuca KeyError, gdy nie ma tam danego wydarzenia.
+                # client.events i rzuca KeyError, gdy nie ma tam danego ID.
                 result = await fetch_event_direct(client, str(args[0]))
+            elif method == "get_posts" and not hasattr(client, "get_posts"):
+                # Kompatybilność ze starszym wydaniem pakietu spond:
+                # ten sam endpoint grupowy pobieramy przez sesję uwierzytelnionego klienta.
+                if not client.groups:
+                    await client.get_groups()
+                params = {
+                    "type": "PLAIN",
+                    "max": str(kwargs.get("max_posts", 50)),
+                    "includeComments": str(kwargs.get("include_comments", True)).lower(),
+                }
+                if kwargs.get("group_id"):
+                    params["groupId"] = str(kwargs["group_id"])
+                async with client.clientsession.get(
+                    f"{client.api_url}posts/", headers=client.auth_headers, params=params
+                ) as response:
+                    if response.status == 429:
+                        raise HTTPException(status_code=429, detail="Spond ograniczył liczbę żądań.", headers={"Retry-After": response.headers.get("Retry-After", "60")})
+                    if not response.ok:
+                        detail = (await response.text())[:300]
+                        raise HTTPException(status_code=response.status if 400 <= response.status < 500 else 502, detail=f"Spond posts HTTP {response.status}: {detail}")
+                    result = await response.json()
             else:
                 result = await getattr(client, method)(*args, **kwargs)
         except HTTPException:
@@ -249,7 +279,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="PLN Spond API",
     description="Prywatny most API pomiędzy WordPress PLN a kontem Spond.",
-    version="0.1.5",
+    version="0.1.6",
     lifespan=lifespan,
 )
 
@@ -295,6 +325,31 @@ async def events(
     except Exception as exc:
         logger.exception("Błąd w GET /events.")
         raise HTTPException(status_code=502, detail=f"Błąd Spond: {type(exc).__name__}. Szczegóły w logach Render.") from exc
+
+
+@app.get("/posts")
+async def posts(
+    x_pln_token: str | None = Header(default=None),
+    group_id: str = Query(..., description="Identyfikator grupy Spond"),
+    max_posts: int = Query(default=50, ge=1, le=100),
+):
+    """Pobierz wpisy z tablicy wskazanej grupy Spond."""
+    require_token(x_pln_token)
+    try:
+        data = await cached_request(
+            f"posts:{group_id}:{max_posts}",
+            CACHE_TTL_POSTS,
+            "get_posts",
+            group_id=group_id,
+            max_posts=max_posts,
+            include_comments=True,
+        )
+        return {"items": data or []}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Błąd w GET /posts (group_id=%s).", group_id)
+        raise HTTPException(status_code=502, detail=f"Błąd pobierania postów Spond: {type(exc).__name__}. Szczegóły w logach Render.") from exc
 
 
 @app.get("/members")
