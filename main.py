@@ -279,7 +279,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="PLN Spond API",
     description="Prywatny most API pomiędzy WordPress PLN a kontem Spond.",
-    version="0.1.7",
+    version="0.1.8",
     lifespan=lifespan,
 )
 
@@ -343,6 +343,145 @@ async def events(
         raise HTTPException(status_code=502, detail=f"Błąd Spond: {type(exc).__name__}. Szczegóły w logach Render.") from exc
 
 
+
+def _person_name(value: Any) -> str:
+    """Return a readable Spond first/last name from a person-like object."""
+    if isinstance(value, dict):
+        first = (
+            value.get("firstName") or value.get("first_name")
+            or value.get("givenName") or value.get("given_name")
+        )
+        last = (
+            value.get("lastName") or value.get("last_name")
+            or value.get("familyName") or value.get("family_name")
+        )
+        full = " ".join(str(part).strip() for part in (first, last) if part)
+        if full.strip():
+            return full.strip()
+        for key in ("name", "displayName", "display_name", "fullName", "full_name"):
+            candidate = value.get(key)
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()
+    return ""
+
+
+def _member_lookup(members: Any) -> dict[str, str]:
+    """Index Spond group members by all common ID aliases."""
+    result: dict[str, str] = {}
+    if isinstance(members, dict):
+        members = members.get("members") or members.get("items") or []
+    if not isinstance(members, list):
+        return result
+    id_keys = (
+        "id", "memberId", "member_id", "spondId", "spond_id",
+        "userId", "user_id", "profileId", "profile_id",
+    )
+    for member in members:
+        if not isinstance(member, dict):
+            continue
+        name = _person_name(member)
+        if not name:
+            continue
+        for key in id_keys:
+            value = member.get(key)
+            if value is not None and str(value).strip():
+                result[str(value).strip()] = name
+    return result
+
+
+def _resolve_comment_author(comment: dict[str, Any], member_map: dict[str, str]) -> str:
+    """Resolve comment author from embedded person data or Spond member ID."""
+    # First inspect fields that explicitly describe the author/creator.
+    author_keys = (
+        "author", "createdBy", "created_by", "creator", "user",
+        "member", "profile", "sender", "person",
+    )
+    for key in author_keys:
+        value = comment.get(key)
+        if isinstance(value, dict):
+            name = _person_name(value)
+            if name:
+                return name
+            for id_key in (
+                "memberId", "member_id", "spondMemberId", "spond_member_id",
+                "userId", "user_id", "profileId", "profile_id", "id",
+            ):
+                candidate = value.get(id_key)
+                if candidate is not None and str(candidate).strip() in member_map:
+                    return member_map[str(candidate).strip()]
+        elif isinstance(value, str) and value.strip() in member_map:
+            return member_map[value.strip()]
+
+    # Then look for explicit author ID fields at the comment root.
+    for key in (
+        "authorId", "author_id", "createdById", "created_by_id",
+        "memberId", "member_id", "spondMemberId", "spond_member_id",
+        "userId", "user_id", "profileId", "profile_id",
+    ):
+        candidate = comment.get(key)
+        if candidate is not None and str(candidate).strip() in member_map:
+            return member_map[str(candidate).strip()]
+
+    # Some Spond responses nest author data one level deeper.
+    def walk(value: Any, depth: int = 0) -> str:
+        if depth > 4:
+            return ""
+        if isinstance(value, dict):
+            name = _person_name(value)
+            if name:
+                return name
+            for key in (
+                "authorId", "author_id", "createdById", "created_by_id",
+                "memberId", "member_id", "spondMemberId", "spond_member_id",
+                "userId", "user_id", "profileId", "profile_id",
+            ):
+                candidate = value.get(key)
+                if candidate is not None and str(candidate).strip() in member_map:
+                    return member_map[str(candidate).strip()]
+            for key, child in value.items():
+                if key in ("id", "postId", "eventId", "commentId"):
+                    continue
+                found = walk(child, depth + 1)
+                if found:
+                    return found
+        elif isinstance(value, list):
+            for child in value:
+                found = walk(child, depth + 1)
+                if found:
+                    return found
+        return ""
+    return walk(comment)
+
+
+def _enrich_comments(value: Any, member_map: dict[str, str]) -> Any:
+    """Recursively add stable author fields to Spond comment objects."""
+    if isinstance(value, list):
+        return [_enrich_comments(item, member_map) for item in value]
+    if not isinstance(value, dict):
+        return value
+
+    enriched = {key: _enrich_comments(item, member_map) for key, item in value.items()}
+    # Only enrich objects that look like comments, not every nested Spond object.
+    looks_like_comment = any(
+        key in value for key in (
+            "commentId", "comment_id", "createdAt", "created_at",
+            "text", "message", "content", "body",
+        )
+    )
+    if looks_like_comment:
+        author = _resolve_comment_author(value, member_map)
+        if author:
+            enriched["authorName"] = author
+            enriched["author_name"] = author
+            if isinstance(value.get("author"), dict):
+                enriched["author"] = {
+                    **value["author"],
+                    "name": author,
+                    "displayName": author,
+                }
+    return enriched
+
+
 @app.get("/posts")
 async def posts(
     x_pln_token: str | None = Header(default=None),
@@ -360,7 +499,16 @@ async def posts(
             max_posts=max_posts,
             include_comments=True,
         )
-        return {"items": data or []}
+
+        # Pobierz członków tej samej grupy i połącz identyfikatory autora
+        # komentarza z imieniem i nazwiskiem zwracanym przez Spond.
+        group = await cached_request(
+            f"group:{group_id}", CACHE_TTL_MEMBERS, "get_group", group_id
+        )
+        members_data = group.get("members", []) if isinstance(group, dict) else []
+        member_map = _member_lookup(members_data)
+        enriched = _enrich_comments(data or [], member_map)
+        return {"items": enriched, "members_indexed": len(member_map)}
     except HTTPException:
         raise
     except Exception as exc:
