@@ -249,7 +249,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="PLN Spond API",
     description="Prywatny most API pomiędzy WordPress PLN a kontem Spond.",
-    version="0.1.4",
+    version="0.1.5",
     lifespan=lifespan,
 )
 
@@ -327,3 +327,50 @@ async def attendance(
     except Exception as exc:
         logger.exception("Błąd w GET /attendance.")
         raise HTTPException(status_code=502, detail=f"Błąd Spond: {type(exc).__name__}. Szczegóły w logach Render.") from exc
+
+@app.post("/response")
+async def change_response(
+    payload: dict[str, Any],
+    x_pln_token: str | None = Header(default=None),
+):
+    """Zmień odpowiedź uczestnika wydarzenia Spond."""
+    require_token(x_pln_token)
+
+    event_id = str(payload.get("event_id", "")).strip()
+    member_id = str(payload.get("member_id", "")).strip()
+    accepted = payload.get("accepted")
+    group_id = str(payload.get("group_id", "")).strip()
+
+    if not event_id or not member_id or not isinstance(accepted, bool):
+        raise HTTPException(
+            status_code=400,
+            detail="Wymagane: event_id, member_id i accepted (boolean).",
+        )
+
+    try:
+        result = await spond_request(
+            "change_response",
+            event_id,
+            member_id,
+            {"accepted": "true" if accepted else "false"},
+        )
+
+        # Usuń nieaktualne dane wydarzenia i listy odpowiedzi,
+        # aby po zmianie statusu panel od razu pobrał świeży stan.
+        async with _cache_lock:
+            _cache.pop(f"attendance:{event_id}", None)
+            _cache.pop(f"events:{group_id or 'all'}", None)
+
+        return {"ok": True, "item": result}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "Błąd podczas zmiany odpowiedzi Spond (event_id=%s, member_id=%s).",
+            event_id,
+            member_id,
+        )
+        raise HTTPException(
+            status_code=502,
+            detail=f"Nie udało się zmienić odpowiedzi Spond: {type(exc).__name__}.",
+        ) from exc
