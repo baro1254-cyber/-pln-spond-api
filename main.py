@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
 
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import FastAPI, Body, Header, HTTPException, Query
 from spond import spond
 
 logging.basicConfig(
@@ -113,6 +113,22 @@ async def spond_request(method: str, *args: Any, **kwargs: Any):
                 # Biblioteka Spond przechowuje ostatnią listę postów w kliencie.
                 # Czyścimy ją przed pobraniem, aby filtr grupy nie użył starego wyniku.
                 client.posts = None
+            if method == "create_comment":
+                post_id, comment_payload = str(args[0]), dict(args[1])
+                async with client.clientsession.post(
+                    f"{client.api_url}posts/{post_id}/comments",
+                    headers=client.auth_headers,
+                    json=comment_payload,
+                ) as response:
+                    if response.status == 429:
+                        raise HTTPException(status_code=429, detail="Spond ograniczył liczbę żądań.", headers={"Retry-After": response.headers.get("Retry-After", "60")})
+                    if not response.ok:
+                        detail = (await response.text())[:300]
+                        raise HTTPException(status_code=response.status if 400 <= response.status < 500 else 502, detail=f"Spond comment HTTP {response.status}: {detail}")
+                    try:
+                        return await response.json()
+                    except Exception:
+                        return {"ok": True, "status": response.status}
             fn = getattr(client, method)
             return await fn(*args, **kwargs)
         except Exception as exc:
@@ -546,6 +562,41 @@ async def posts(
     except Exception as exc:
         logger.exception("Błąd w GET /posts (group_id=%s).", group_id)
         raise HTTPException(status_code=502, detail=f"Błąd pobierania postów Spond: {type(exc).__name__}. Szczegóły w logach Render.") from exc
+
+
+@app.post("/comments")
+async def create_comment(
+    payload: dict = Body(...),
+    x_pln_token: str | None = Header(default=None),
+):
+    """Opublikuj komentarz pod postem Spond."""
+    require_token(x_pln_token)
+    post_id = str(payload.get("post_id", "")).strip()
+    group_id = str(payload.get("group_id", "")).strip()
+    text = str(payload.get("text", "")).strip()
+    if not post_id or not group_id or not text:
+        raise HTTPException(status_code=400, detail="Wymagane: post_id, group_id i text.")
+    if len(text) > 5000:
+        raise HTTPException(status_code=400, detail="Komentarz może mieć maksymalnie 5000 znaków.")
+    try:
+        # Ogranicz możliwość komentowania posta spoza wybranej grupy.
+        posts_data = await cached_request(
+            f"posts:{group_id}:50", CACHE_TTL_POSTS, "get_posts",
+            group_id=group_id, max_posts=50, include_comments=True,
+        )
+        raw_items = posts_data.get("items", posts_data.get("posts", posts_data)) if isinstance(posts_data, dict) else posts_data
+        if not isinstance(raw_items, list) or not any(isinstance(item, dict) and str(item.get("id", "")) == post_id for item in raw_items):
+            raise HTTPException(status_code=404, detail="Nie znaleziono posta w wybranej grupie Spond.")
+
+        result = await spond_request("create_comment", post_id, {"text": text, "notifications": {"mentions": []}})
+        async with _cache_lock:
+            _cache.pop(f"posts:{group_id}:50", None)
+        return {"ok": True, "item": result}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Błąd publikowania komentarza Spond (post_id=%s).", post_id)
+        raise HTTPException(status_code=502, detail=f"Nie udało się opublikować komentarza w Spond: {type(exc).__name__}.") from exc
 
 
 @app.get("/members")
