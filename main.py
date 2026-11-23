@@ -279,7 +279,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="PLN Spond API",
     description="Prywatny most API pomiędzy WordPress PLN a kontem Spond.",
-    version="0.1.6",
+    version="0.1.7",
     lifespan=lifespan,
 )
 
@@ -292,6 +292,22 @@ async def root():
 @app.get("/health")
 async def health():
     return {"status": "ok", "service": "pln-spond-api"}
+
+
+@app.get("/connection")
+async def connection(x_pln_token: str | None = Header(default=None)):
+    """Sprawdź rzeczywiste połączenie z kontem Spond i zwróć nazwę konta."""
+    require_token(x_pln_token)
+    try:
+        # get_groups wymusza uwierzytelnienie Spond; wynik jest współdzielony
+        # z endpointem /groups przez ten sam krótki cache.
+        await cached_request("groups", CACHE_TTL_GROUPS, "get_groups")
+        return {"ok": True, "connected": True, "username": SPOND_USERNAME}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Błąd w GET /connection.")
+        raise HTTPException(status_code=502, detail=f"Nie udało się uwierzytelnić konta Spond: {type(exc).__name__}. Szczegóły w logach Render.") from exc
 
 
 @app.get("/groups")
