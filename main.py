@@ -109,6 +109,8 @@ async def spond_request(method: str, *args: Any, **kwargs: Any):
             if method == "get_event":
                 if not client.events:
                     await client.get_events(include_scheduled=True, max_events=500)
+            if method == "get_messages":
+                client.messages = None
             if method == "get_posts":
                 # Biblioteka Spond przechowuje ostatnią listę postów w kliencie.
                 # Czyścimy ją przed pobraniem, aby filtr grupy nie użył starego wyniku.
@@ -226,6 +228,10 @@ async def cached_request(key: str, ttl: int, method: str, *args: Any, **kwargs: 
                 # Posts are also cached on the client without group scoping.
                 if hasattr(client, "posts"):
                     client.posts = None
+            elif method == "get_messages":
+                # Chat list is cached by the SDK; refresh it on cache expiry.
+                if hasattr(client, "messages"):
+                    client.messages = None
             if method == "get_event":
                 # W starszej wersji biblioteki get_event() szuka tylko w cache
                 # client.events i rzuca KeyError, gdy nie ma tam danego ID.
@@ -295,7 +301,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="PLN Spond API",
     description="Prywatny most API pomiędzy WordPress PLN a kontem Spond.",
-    version="0.1.8",
+    version="0.3.0",
     lifespan=lifespan,
 )
 
@@ -562,6 +568,57 @@ async def posts(
     except Exception as exc:
         logger.exception("Błąd w GET /posts (group_id=%s).", group_id)
         raise HTTPException(status_code=502, detail=f"Błąd pobierania postów Spond: {type(exc).__name__}. Szczegóły w logach Render.") from exc
+
+
+@app.get("/chats")
+async def chats(
+    x_pln_token: str | None = Header(default=None),
+    max_chats: int = Query(default=100, ge=1, le=200),
+):
+    """Pobierz listę rozmów prywatnych i grupowych z konta Spond."""
+    require_token(x_pln_token)
+    try:
+        data = await cached_request(f"chats:{max_chats}", 15, "get_messages", max_chats=max_chats)
+        return {"items": data or []}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Błąd pobierania czatów Spond.")
+        raise HTTPException(status_code=502, detail=f"Nie udało się pobrać czatów Spond: {type(exc).__name__}. Szczegóły w logach Render.") from exc
+
+
+@app.post("/chats/message")
+async def send_chat_message(
+    payload: dict[str, Any] = Body(...),
+    x_pln_token: str | None = Header(default=None),
+):
+    """Wyślij wiadomość tekstową do istniejącej rozmowy Spond."""
+    require_token(x_pln_token)
+    chat_id = str(payload.get("chat_id", payload.get("chatId", ""))).strip()
+    message_text = str(payload.get("text", "")).strip()
+    if not chat_id or not message_text:
+        raise HTTPException(status_code=400, detail="Wymagane: chat_id i text.")
+    if len(message_text) > 4000:
+        raise HTTPException(status_code=400, detail="Wiadomość może mieć maksymalnie 4000 znaków.")
+    try:
+        # Sprawdź, czy rozmowa należy do zalogowanego konta Spond.
+        chats_data = await cached_request("chats:100", 15, "get_messages", max_chats=100)
+        if not isinstance(chats_data, list) or not any(
+            isinstance(item, dict) and str(item.get("id", item.get("chatId", item.get("chat_id", "")))) == chat_id
+            for item in chats_data
+        ):
+            raise HTTPException(status_code=404, detail="Nie znaleziono rozmowy na koncie Spond.")
+        result = await spond_request("send_message", message_text, chat_id=chat_id)
+        async with _cache_lock:
+            for key in list(_cache):
+                if key.startswith("chats:"):
+                    _cache.pop(key, None)
+        return {"ok": True, "item": result}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Błąd wysyłania wiadomości Spond (chat_id=%s).", chat_id)
+        raise HTTPException(status_code=502, detail=f"Nie udało się wysłać wiadomości Spond: {type(exc).__name__}.") from exc
 
 
 @app.post("/comments")
