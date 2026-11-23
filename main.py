@@ -366,31 +366,63 @@ def _person_name(value: Any) -> str:
 
 
 def _member_lookup(members: Any) -> dict[str, str]:
-    """Index Spond group members by all common ID aliases."""
+    """Index Spond members by member ID and, crucially, nested profile ID."""
     result: dict[str, str] = {}
     if isinstance(members, dict):
         members = members.get("members") or members.get("items") or []
     if not isinstance(members, list):
         return result
-    id_keys = (
-        "id", "memberId", "member_id", "spondId", "spond_id",
-        "userId", "user_id", "profileId", "profile_id",
-    )
+
+    member_id_keys = ("id", "memberId", "member_id", "spondId", "spond_id")
+    profile_id_keys = ("id", "profileId", "profile_id", "fromProfileId")
+    profile_keys = ("profile", "person", "user", "spondProfile", "spond_profile")
+
     for member in members:
         if not isinstance(member, dict):
             continue
-        name = _person_name(member)
+
+        # Spond group members commonly store firstName/lastName inside profile.
+        people = [member]
+        for key in profile_keys:
+            nested = member.get(key)
+            if isinstance(nested, dict):
+                people.append(nested)
+
+        name = ""
+        for person in people:
+            name = _person_name(person)
+            if name:
+                break
         if not name:
             continue
-        for key in id_keys:
+
+        # Keep both the member ID and profile ID: post comments use fromProfileId.
+        for key in member_id_keys:
             value = member.get(key)
             if value is not None and str(value).strip():
                 result[str(value).strip()] = name
+
+        for person in people[1:]:
+            for key in profile_id_keys:
+                value = person.get(key)
+                if value is not None and str(value).strip():
+                    result[str(value).strip()] = name
+
+        # Some API/library versions expose profileId directly on the member.
+        for key in ("profileId", "profile_id", "fromProfileId"):
+            value = member.get(key)
+            if value is not None and str(value).strip():
+                result[str(value).strip()] = name
+
     return result
 
 
 def _resolve_comment_author(comment: dict[str, Any], member_map: dict[str, str]) -> str:
     """Resolve comment author from embedded person data or Spond member ID."""
+    # Spond comments identify their author with fromProfileId (not memberId).
+    profile_id = comment.get("fromProfileId") or comment.get("from_profile_id")
+    if profile_id is not None and str(profile_id).strip() in member_map:
+        return member_map[str(profile_id).strip()]
     # First inspect fields that explicitly describe the author/creator.
     author_keys = (
         "author", "createdBy", "created_by", "creator", "user",
@@ -404,7 +436,7 @@ def _resolve_comment_author(comment: dict[str, Any], member_map: dict[str, str])
                 return name
             for id_key in (
                 "memberId", "member_id", "spondMemberId", "spond_member_id",
-                "userId", "user_id", "profileId", "profile_id", "id",
+                "userId", "user_id", "profileId", "profile_id", "fromProfileId", "from_profile_id", "id",
             ):
                 candidate = value.get(id_key)
                 if candidate is not None and str(candidate).strip() in member_map:
@@ -416,7 +448,7 @@ def _resolve_comment_author(comment: dict[str, Any], member_map: dict[str, str])
     for key in (
         "authorId", "author_id", "createdById", "created_by_id",
         "memberId", "member_id", "spondMemberId", "spond_member_id",
-        "userId", "user_id", "profileId", "profile_id",
+        "userId", "user_id", "profileId", "profile_id", "fromProfileId", "from_profile_id",
     ):
         candidate = comment.get(key)
         if candidate is not None and str(candidate).strip() in member_map:
@@ -433,7 +465,7 @@ def _resolve_comment_author(comment: dict[str, Any], member_map: dict[str, str])
             for key in (
                 "authorId", "author_id", "createdById", "created_by_id",
                 "memberId", "member_id", "spondMemberId", "spond_member_id",
-                "userId", "user_id", "profileId", "profile_id",
+                "userId", "user_id", "profileId", "profile_id", "fromProfileId", "from_profile_id",
             ):
                 candidate = value.get(key)
                 if candidate is not None and str(candidate).strip() in member_map:
