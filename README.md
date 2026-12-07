@@ -38,3 +38,22 @@ W Render po wdrożeniu możesz otworzyć `/docs`. Wybierz endpoint, kliknij **Tr
 
 ## Ograniczenia bezpłatnego Render
 Darmowy Web Service zasypia po 15 minutach bezczynności, a pierwsze żądanie po uśpieniu może czekać na uruchomienie. Render zastrzega, że zasoby Free są do testów i projektów hobbystycznych, nie do krytycznej produkcji. Darmowa usługa może być restartowana i ma limity użycia.
+
+
+## PLN Steam Inventory (proxy przez Render)
+
+Usługa udostępnia także dwa endpointy dla niezależnej wtyczki WordPress PLN Steam Inventory:
+- `GET /steam/inventory/{steam_id}` – pobiera publiczny ekwipunek CS2 i cache'uje go przez 30 minut.
+- `POST /steam/prices` – pobiera maksymalnie 5 brakujących cen rynkowych w EUR na jedno wywołanie; ceny są cache'owane przez 12 godzin.
+
+Oba endpointy wymagają tego samego nagłówka `X-PLN-Token`, co endpointy Spond. Nie trzeba dodawać nowych zmiennych Environment, jeśli `PLN_API_TOKEN` jest już ustawiony.
+
+Zapytania do Steam są serializowane. Po HTTP 429 Render respektuje `Retry-After`, a jeśli Steam go nie poda, stopniowo wydłuża przerwę od 15 minut do maksymalnie 24 godzin. Nie ma automatycznego obchodzenia limitów ani agresywnych ponowień. Cache jest pamięcią procesu Render i może zostać wyczyszczony po restarcie/usypianiu usługi.
+
+### Konfiguracja w WordPressie
+
+Po zaktualizowaniu wtyczki PLN Steam Inventory do wersji 1.2.0 otwórz **Ustawienia → PLN Steam Inventory** i wpisz:
+- adres usługi Render, np. `https://pln-spond-api.onrender.com`
+- dokładnie ten sam token, który jest zapisany w Render jako `PLN_API_TOKEN`.
+
+Połączenie Steam OpenID nadal odbywa się oficjalnie przez Steam. Pobieranie ekwipunku i cen rynkowych odbywa się przez Render.

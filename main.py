@@ -1,6 +1,9 @@
 import asyncio
+import aiohttp
 import logging
 import os
+import re
+from urllib.parse import quote
 import secrets
 import time
 from contextlib import asynccontextmanager
@@ -301,7 +304,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="PLN Spond API",
     description="Prywatny most API pomiędzy WordPress PLN a kontem Spond.",
-    version="0.3.0",
+    version="0.4.0",
     lifespan=lifespan,
 )
 
@@ -733,3 +736,221 @@ async def change_response(
             status_code=502,
             detail=f"Nie udało się zmienić odpowiedzi Spond: {type(exc).__name__}.",
         ) from exc
+
+
+# ---------------------------------------------------------------------------
+# PLN Steam Inventory proxy
+# Steam traffic is sent from Render rather than the InfinityFree WordPress host.
+# Requests are serialized, cached, and globally paused after HTTP 429.
+# ---------------------------------------------------------------------------
+_STEAM_CACHE: dict[str, tuple[float, Any]] = {}
+_STEAM_LOCK = asyncio.Lock()
+_STEAM_COOLDOWN_UNTIL = 0.0
+_STEAM_429_COUNT = 0
+_STEAM_CACHE_INVENTORY_TTL = 1800
+_STEAM_CACHE_PRICE_TTL = 43200
+
+
+def _steam_retry_after(response: Any, fallback: int) -> int:
+    value = response.headers.get("Retry-After") if response is not None else None
+    if value:
+        try:
+            return max(300, min(86400, int(value)))
+        except (TypeError, ValueError):
+            try:
+                retry_at = parsedate_to_datetime(value)
+                if retry_at.tzinfo is None:
+                    retry_at = retry_at.replace(tzinfo=timezone.utc)
+                return max(300, min(86400, int((retry_at - datetime.now(timezone.utc)).total_seconds())))
+            except Exception:
+                pass
+    return fallback
+
+
+def _steam_check_cooldown() -> None:
+    remaining = int(_STEAM_COOLDOWN_UNTIL - time.monotonic())
+    if remaining > 0:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Steam tymczasowo ograniczył zapytania. Następna próba za około {max(1, remaining // 60)} min.",
+            headers={"Retry-After": str(remaining)},
+        )
+
+
+async def _steam_get_json_locked(url: str, params: dict[str, str] | None = None) -> Any:
+    """Caller must hold _STEAM_LOCK. Never retries a Steam request automatically."""
+    global _STEAM_COOLDOWN_UNTIL, _STEAM_429_COUNT
+    _steam_check_cooldown()
+    timeout = aiohttp.ClientTimeout(total=25, connect=10)
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "Mozilla/5.0 (compatible; PLN-Steam-Inventory/1.2.0)",
+    }
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+        async with session.get(url, params=params) as response:
+            if response.status == 429:
+                _STEAM_429_COUNT = min(7, _STEAM_429_COUNT + 1)
+                fallback = min(86400, 900 * (2 ** (_STEAM_429_COUNT - 1)))
+                cooldown = _steam_retry_after(response, fallback)
+                _STEAM_COOLDOWN_UNTIL = time.monotonic() + cooldown
+                logger.warning("Steam HTTP 429; wstrzymuję zapytania na %s s.", cooldown)
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"Steam ograniczył liczbę zapytań. Render wstrzymał kolejne próby na {cooldown} s.",
+                    headers={"Retry-After": str(cooldown)},
+                )
+            if response.status == 403:
+                raise HTTPException(status_code=403, detail="Steam odrzucił dostęp do ekwipunku. Sprawdź publiczną widoczność ekwipunku.")
+            if response.status != 200:
+                body = (await response.text())[:250]
+                raise HTTPException(status_code=502, detail=f"Steam HTTP {response.status}: {body}")
+            try:
+                data = await response.json(content_type=None)
+            except Exception as exc:
+                raise HTTPException(status_code=502, detail="Steam zwrócił nieprawidłową odpowiedź JSON.") from exc
+            return data
+
+
+@app.get("/steam/inventory/{steam_id}")
+async def steam_inventory(
+    steam_id: str,
+    x_pln_token: str | None = Header(default=None),
+):
+    """Fetch and cache a public CS2 inventory through Render."""
+    require_token(x_pln_token)
+    if not re.fullmatch(r"7656119[0-9]{10}", steam_id):
+        raise HTTPException(status_code=400, detail="Nieprawidłowy SteamID64.")
+    cache_key = f"steam:inventory:{steam_id}"
+    now = time.monotonic()
+    cached = _STEAM_CACHE.get(cache_key)
+    if cached and cached[0] > now:
+        return cached[1]
+
+    async with _STEAM_LOCK:
+        now = time.monotonic()
+        cached = _STEAM_CACHE.get(cache_key)
+        if cached and cached[0] > now:
+            return cached[1]
+
+        base_url = f"https://steamcommunity.com/inventory/{steam_id}/730/2"
+        assets: list[dict[str, Any]] = []
+        descriptions: list[dict[str, Any]] = []
+        last_assetid = ""
+        for page in range(5):
+            params = {"l": "english", "count": "2000"}
+            if last_assetid:
+                params["start_assetid"] = last_assetid
+            data = await _steam_get_json_locked(base_url, params)
+            if not isinstance(data, dict) or "assets" not in data:
+                raise HTTPException(status_code=502, detail="Steam nie zwrócił prawidłowych danych ekwipunku.")
+            assets.extend(data.get("assets") or [])
+            descriptions.extend(data.get("descriptions") or [])
+            if not data.get("more_items") or not data.get("last_assetid"):
+                break
+            last_assetid = str(data["last_assetid"])
+
+        desc_map = {
+            f"{d.get('classid', '')}_{d.get('instanceid', '0')}": d
+            for d in descriptions if isinstance(d, dict)
+        }
+        items: list[dict[str, Any]] = []
+        for asset in assets:
+            if not isinstance(asset, dict):
+                continue
+            desc_key = f"{asset.get('classid', '')}_{asset.get('instanceid', '0')}"
+            desc = desc_map.get(desc_key)
+            if not desc or not desc.get("market_hash_name") or not desc.get("icon_url"):
+                continue
+            icon_path = quote(str(desc["icon_url"]).lstrip("/"), safe="/")
+            items.append({
+                "name": str(desc["market_hash_name"]),
+                "type": str(desc.get("type") or "Przedmiot CS2"),
+                "icon": f"https://community.cloudflare.steamstatic.com/economy/image/{icon_path}/160fx160f",
+                "marketable": bool(desc.get("marketable")),
+                "tradable": bool(desc.get("tradable")),
+                "classid": str(asset.get("classid", "")),
+                "instanceid": str(asset.get("instanceid", "0")),
+                "amount": max(1, int(asset.get("amount", 1) or 1)),
+            })
+        result = {
+            "items": items,
+            "count": len(items),
+            "updated": int(time.time()),
+            "steam_id": steam_id,
+            "error": "",
+        }
+        _STEAM_CACHE[cache_key] = (time.monotonic() + _STEAM_CACHE_INVENTORY_TTL, result)
+        global _STEAM_429_COUNT, _STEAM_COOLDOWN_UNTIL
+        _STEAM_429_COUNT = 0
+        _STEAM_COOLDOWN_UNTIL = 0.0
+        return result
+
+
+def _steam_price_number(value: str) -> float | None:
+    raw = re.sub(r"[^0-9,.]", "", value or "")
+    if not raw:
+        return None
+    if "," in raw and "." in raw:
+        if raw.rfind(",") > raw.rfind("."):
+            raw = raw.replace(".", "").replace(",", ".")
+        else:
+            raw = raw.replace(",", "")
+    else:
+        raw = raw.replace(",", ".")
+    try:
+        number = float(raw)
+        return number if number > 0 else None
+    except ValueError:
+        return None
+
+
+@app.post("/steam/prices")
+async def steam_prices(
+    payload: dict[str, Any] = Body(...),
+    x_pln_token: str | None = Header(default=None),
+):
+    """Fetch at most five uncached EUR market prices per request."""
+    require_token(x_pln_token)
+    names = payload.get("names", [])
+    if not isinstance(names, list):
+        raise HTTPException(status_code=400, detail="Pole names musi być listą.")
+    clean_names: list[str] = []
+    for name in names:
+        if isinstance(name, str) and name.strip():
+            value = name.strip()[:200]
+            if value not in clean_names:
+                clean_names.append(value)
+    clean_names = clean_names[:5]
+    prices: dict[str, float] = {}
+    missing: list[str] = []
+    now = time.monotonic()
+    for name in clean_names:
+        cached = _STEAM_CACHE.get("steam:price:" + name)
+        if cached and cached[0] > now:
+            prices[name] = float(cached[1])
+        else:
+            missing.append(name)
+
+    async with _STEAM_LOCK:
+        for index, name in enumerate(missing):
+            try:
+                data = await _steam_get_json_locked(
+                    "https://steamcommunity.com/market/priceoverview/",
+                    {"appid": "730", "currency": "3", "market_hash_name": name},
+                )
+            except HTTPException as exc:
+                if exc.status_code == 429:
+                    raise
+                continue
+            if isinstance(data, dict) and data.get("success") and data.get("lowest_price"):
+                number = _steam_price_number(str(data["lowest_price"]))
+                if number is not None:
+                    prices[name] = number
+                    _STEAM_CACHE["steam:price:" + name] = (time.monotonic() + _STEAM_CACHE_PRICE_TTL, number)
+            if index < len(missing) - 1:
+                await asyncio.sleep(0.8)
+    if missing:
+        global _STEAM_429_COUNT, _STEAM_COOLDOWN_UNTIL
+        _STEAM_429_COUNT = 0
+        _STEAM_COOLDOWN_UNTIL = 0.0
+    return {"prices": prices, "checked": len(missing), "currency": "EUR"}
