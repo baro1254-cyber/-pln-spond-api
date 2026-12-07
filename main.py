@@ -862,12 +862,28 @@ async def steam_inventory(
             if not desc or not desc.get("market_hash_name") or not desc.get("icon_url"):
                 continue
             icon_path = quote(str(desc["icon_url"]).lstrip("/"), safe="/")
+            rarity_tag = next((tag for tag in (desc.get("tags") or [])
+                               if isinstance(tag, dict) and str(tag.get("category", "")).lower() == "rarity"), {})
+            rarity_name = str(rarity_tag.get("localized_name") or rarity_tag.get("name") or "")
+            rarity_color = str(rarity_tag.get("color") or "")
+            if not re.fullmatch(r"[0-9a-fA-F]{6}", rarity_color):
+                rarity_fallbacks = {
+                    "consumer grade": "b0c3d9", "industrial grade": "5e98d9",
+                    "mil-spec grade": "4b69ff", "restricted": "8847ff",
+                    "classified": "d32ce6", "covert": "eb4b4b", "contraband": "e4ae39",
+                    "konsumencka": "b0c3d9", "przemysłowa": "5e98d9",
+                    "wojskowa": "4b69ff", "spoza obiegu": "8847ff",
+                    "tajna": "d32ce6", "ukryta": "eb4b4b", "kontrabanda": "e4ae39",
+                }
+                rarity_color = rarity_fallbacks.get(rarity_name.lower(), "b0c3d9")
             items.append({
                 "name": str(desc["market_hash_name"]),
                 "type": str(desc.get("type") or "Przedmiot CS2"),
                 "icon": f"https://community.cloudflare.steamstatic.com/economy/image/{icon_path}/160fx160f",
                 "marketable": bool(desc.get("marketable")),
                 "tradable": bool(desc.get("tradable")),
+                "rarity": rarity_name,
+                "rarity_color": rarity_color.lower(),
                 "classid": str(asset.get("classid", "")),
                 "instanceid": str(asset.get("instanceid", "0")),
                 "amount": max(1, int(asset.get("amount", 1) or 1)),
@@ -922,7 +938,9 @@ async def steam_prices(
                 clean_names.append(value)
     clean_names = clean_names[:5]
     prices: dict[str, float] = {}
+    price_labels: dict[str, str] = {}
     missing: list[str] = []
+    rate_limited = False
     now = time.monotonic()
     for name in clean_names:
         cached = _STEAM_CACHE.get("steam:price:" + name)
@@ -940,17 +958,22 @@ async def steam_prices(
                 )
             except HTTPException as exc:
                 if exc.status_code == 429:
-                    raise
+                    # Zwróć ceny już dostępne w cache zamiast odrzucać całą odpowiedź.
+                    # Render zachowuje globalną przerwę ochronną ustawioną przez _steam_get_json_locked.
+                    rate_limited = True
+                    break
                 continue
-            if isinstance(data, dict) and data.get("success") and data.get("lowest_price"):
-                number = _steam_price_number(str(data["lowest_price"]))
+            if isinstance(data, dict) and data.get("success"):
+                raw_price = str(data.get("lowest_price") or data.get("median_price") or "")
+                number = _steam_price_number(raw_price)
                 if number is not None:
                     prices[name] = number
+                    price_labels[name] = raw_price
                     _STEAM_CACHE["steam:price:" + name] = (time.monotonic() + _STEAM_CACHE_PRICE_TTL, number)
             if index < len(missing) - 1:
-                await asyncio.sleep(0.8)
-    if missing:
+                await asyncio.sleep(1.0)
+    if missing and not rate_limited:
         global _STEAM_429_COUNT, _STEAM_COOLDOWN_UNTIL
         _STEAM_429_COUNT = 0
         _STEAM_COOLDOWN_UNTIL = 0.0
-    return {"prices": prices, "checked": len(missing), "currency": "EUR"}
+    return {"prices": prices, "price_labels": price_labels, "checked": len(missing), "currency": "EUR", "rate_limited": rate_limited}
