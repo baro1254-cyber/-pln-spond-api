@@ -746,8 +746,8 @@ async def change_response(
 # ---------------------------------------------------------------------------
 _STEAM_CACHE: dict[str, tuple[float, Any]] = {}
 _STEAM_LOCK = asyncio.Lock()
-_STEAM_COOLDOWN_UNTIL = 0.0
-_STEAM_429_COUNT = 0
+_STEAM_INVENTORY_COOLDOWN_UNTIL = 0.0
+_STEAM_MARKET_COOLDOWN_UNTIL = 0.0
 _STEAM_CACHE_INVENTORY_TTL = 1800
 _STEAM_CACHE_PRICE_TTL = 43200
 _CS2SH_CACHE_PRICE_TTL = 600
@@ -757,32 +757,33 @@ def _steam_retry_after(response: Any, fallback: int) -> int:
     value = response.headers.get("Retry-After") if response is not None else None
     if value:
         try:
-            return max(300, min(86400, int(value)))
+            return max(1, min(86400, int(value)))
         except (TypeError, ValueError):
             try:
                 retry_at = parsedate_to_datetime(value)
                 if retry_at.tzinfo is None:
                     retry_at = retry_at.replace(tzinfo=timezone.utc)
-                return max(300, min(86400, int((retry_at - datetime.now(timezone.utc)).total_seconds())))
+                return max(1, min(86400, int((retry_at - datetime.now(timezone.utc)).total_seconds())))
             except Exception:
                 pass
     return fallback
 
 
-def _steam_check_cooldown() -> None:
-    remaining = int(_STEAM_COOLDOWN_UNTIL - time.monotonic())
+def _steam_check_cooldown(bucket: str = "inventory") -> None:
+    until = _STEAM_MARKET_COOLDOWN_UNTIL if bucket == "market" else _STEAM_INVENTORY_COOLDOWN_UNTIL
+    remaining = int(until - time.monotonic())
     if remaining > 0:
         raise HTTPException(
             status_code=429,
-            detail=f"Steam tymczasowo ograniczył zapytania. Następna próba za około {max(1, remaining // 60)} min.",
+            detail=f"Steam tymczasowo ograniczył zapytania. Następna próba za około {max(1, (remaining + 59) // 60)} min.",
             headers={"Retry-After": str(remaining)},
         )
 
 
-async def _steam_get_json_locked(url: str, params: dict[str, str] | None = None) -> Any:
-    """Caller must hold _STEAM_LOCK. Never retries a Steam request automatically."""
-    global _STEAM_COOLDOWN_UNTIL, _STEAM_429_COUNT
-    _steam_check_cooldown()
+async def _steam_get_json_locked(url: str, params: dict[str, str] | None = None, bucket: str = "inventory") -> Any:
+    """Caller must hold _STEAM_LOCK. Separate inventory and Market cooldowns; never retries automatically."""
+    global _STEAM_INVENTORY_COOLDOWN_UNTIL, _STEAM_MARKET_COOLDOWN_UNTIL
+    _steam_check_cooldown(bucket)
     timeout = aiohttp.ClientTimeout(total=25, connect=10)
     headers = {
         "Accept": "application/json",
@@ -791,11 +792,14 @@ async def _steam_get_json_locked(url: str, params: dict[str, str] | None = None)
     async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
         async with session.get(url, params=params) as response:
             if response.status == 429:
-                _STEAM_429_COUNT = min(7, _STEAM_429_COUNT + 1)
-                fallback = min(86400, 900 * (2 ** (_STEAM_429_COUNT - 1)))
-                cooldown = _steam_retry_after(response, fallback)
-                _STEAM_COOLDOWN_UNTIL = time.monotonic() + cooldown
-                logger.warning("Steam HTTP 429; wstrzymuję zapytania na %s s.", cooldown)
+                # Krótki fallback zamiast własnego eskalowania do 60+ minut.
+                # Jeżeli Steam poda Retry-After, respektujemy dokładnie ten nagłówek.
+                cooldown = _steam_retry_after(response, 300)
+                if bucket == "market":
+                    _STEAM_MARKET_COOLDOWN_UNTIL = time.monotonic() + cooldown
+                else:
+                    _STEAM_INVENTORY_COOLDOWN_UNTIL = time.monotonic() + cooldown
+                logger.warning("Steam HTTP 429 (%s); wstrzymuję ten typ zapytań na %s s.", bucket, cooldown)
                 raise HTTPException(
                     status_code=429,
                     detail=f"Steam ograniczył liczbę zapytań. Render wstrzymał kolejne próby na {cooldown} s.",
@@ -899,9 +903,8 @@ async def steam_inventory(
             "error": "",
         }
         _STEAM_CACHE[cache_key] = (time.monotonic() + _STEAM_CACHE_INVENTORY_TTL, result)
-        global _STEAM_429_COUNT, _STEAM_COOLDOWN_UNTIL
-        _STEAM_429_COUNT = 0
-        _STEAM_COOLDOWN_UNTIL = 0.0
+        global _STEAM_INVENTORY_COOLDOWN_UNTIL
+        _STEAM_INVENTORY_COOLDOWN_UNTIL = 0.0
         return result
 
 
@@ -970,6 +973,7 @@ async def steam_prices(
                 data = await _steam_get_json_locked(
                     "https://steamcommunity.com/market/priceoverview/",
                     {"appid": "730", "currency": "3", "market_hash_name": name},
+                    bucket="market",
                 )
             except HTTPException as exc:
                 if exc.status_code == 429:
@@ -1043,9 +1047,8 @@ async def steam_prices(
             logger.warning("Nie udało się pobrać cen awaryjnych z cs2.sh: %s", type(exc).__name__)
 
     if missing and not rate_limited:
-        global _STEAM_429_COUNT, _STEAM_COOLDOWN_UNTIL
-        _STEAM_429_COUNT = 0
-        _STEAM_COOLDOWN_UNTIL = 0.0
+        global _STEAM_MARKET_COOLDOWN_UNTIL
+        _STEAM_MARKET_COOLDOWN_UNTIL = 0.0
     return {
         "prices": prices,
         "price_labels": price_labels,
