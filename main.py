@@ -23,6 +23,7 @@ logger = logging.getLogger("pln_spond_api")
 PLN_API_TOKEN = os.getenv("PLN_API_TOKEN", "")
 SPOND_USERNAME = os.getenv("SPOND_USERNAME", "")
 SPOND_PASSWORD = os.getenv("SPOND_PASSWORD", "")
+CS2SH_API_KEY = os.getenv("CS2SH_API_KEY", "").strip()
 
 # One authenticated Spond client per Render worker. The library keeps its
 # bearer token on the client instance, so recreating it for every request
@@ -749,6 +750,7 @@ _STEAM_COOLDOWN_UNTIL = 0.0
 _STEAM_429_COUNT = 0
 _STEAM_CACHE_INVENTORY_TTL = 1800
 _STEAM_CACHE_PRICE_TTL = 43200
+_CS2SH_CACHE_PRICE_TTL = 600
 
 
 def _steam_retry_after(response: Any, fallback: int) -> int:
@@ -926,7 +928,7 @@ async def steam_prices(
     payload: dict[str, Any] = Body(...),
     x_pln_token: str | None = Header(default=None),
 ):
-    """Fetch at most five uncached EUR market prices per request."""
+    """Fetch EUR prices from Steam first, then cs2.sh marketplaces as fallback."""
     require_token(x_pln_token)
     names = payload.get("names", [])
     if not isinstance(names, list):
@@ -938,18 +940,30 @@ async def steam_prices(
             if value not in clean_names:
                 clean_names.append(value)
     clean_names = clean_names[:5]
+
     prices: dict[str, float] = {}
     price_labels: dict[str, str] = {}
+    price_sources: dict[str, str] = {}
     missing: list[str] = []
     rate_limited = False
     now = time.monotonic()
+
     for name in clean_names:
         cached = _STEAM_CACHE.get("steam:price:" + name)
         if cached and cached[0] > now:
             prices[name] = float(cached[1])
+            price_sources[name] = "Steam Market"
         else:
-            missing.append(name)
+            external_cached = _STEAM_CACHE.get("cs2sh:price:" + name)
+            if external_cached and external_cached[0] > now:
+                cached_value = external_cached[1]
+                prices[name] = float(cached_value["price"])
+                price_sources[name] = str(cached_value.get("source") or "Rynek CS2")
+            else:
+                missing.append(name)
 
+    # Steam remains the primary source. A global Steam cooldown is respected;
+    # it does not prevent the independent fallback provider from being queried.
     async with _STEAM_LOCK:
         for index, name in enumerate(missing):
             try:
@@ -959,8 +973,6 @@ async def steam_prices(
                 )
             except HTTPException as exc:
                 if exc.status_code == 429:
-                    # Zwróć ceny już dostępne w cache zamiast odrzucać całą odpowiedź.
-                    # Render zachowuje globalną przerwę ochronną ustawioną przez _steam_get_json_locked.
                     rate_limited = True
                     break
                 continue
@@ -970,11 +982,76 @@ async def steam_prices(
                 if number is not None:
                     prices[name] = number
                     price_labels[name] = raw_price
+                    price_sources[name] = "Steam Market"
                     _STEAM_CACHE["steam:price:" + name] = (time.monotonic() + _STEAM_CACHE_PRICE_TTL, number)
             if index < len(missing) - 1:
                 await asyncio.sleep(1.0)
+
+    # Only names still missing a Steam quote are sent to the external provider.
+    fallback_names = [name for name in missing if name not in prices]
+    if fallback_names and CS2SH_API_KEY:
+        try:
+            timeout = aiohttp.ClientTimeout(total=18, connect=8)
+            headers = {
+                "Authorization": f"Bearer {CS2SH_API_KEY}",
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "User-Agent": "PLN-Steam-Inventory/1.2.4",
+            }
+            request_body = {
+                "items": fallback_names,
+                "sources": ["skinport", "csfloat", "youpin", "buff", "c5game"],
+                "currency": "EUR",
+            }
+            async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+                async with session.post("https://api.cs2.sh/v1/prices/latest", json=request_body) as response:
+                    if response.status == 200:
+                        fallback_data = await response.json(content_type=None)
+                        returned_items = fallback_data.get("items", {}) if isinstance(fallback_data, dict) else {}
+                        for name in fallback_names:
+                            row = returned_items.get(name) if isinstance(returned_items, dict) else None
+                            if not isinstance(row, dict):
+                                continue
+                            quotes: list[tuple[float, str]] = []
+                            for provider in ("skinport", "csfloat", "youpin", "buff", "c5game"):
+                                provider_data = row.get(provider)
+                                if not isinstance(provider_data, dict):
+                                    continue
+                                amount = provider_data.get("ask")
+                                if isinstance(amount, (int, float)) and amount > 0:
+                                    quotes.append((float(amount), provider))
+                            if quotes:
+                                # Use the lowest current sell listing among supported sources.
+                                amount, provider = min(quotes, key=lambda quote: quote[0])
+                                source_label = {
+                                    "skinport": "Skinport", "csfloat": "CSFloat",
+                                    "youpin": "Youpin", "buff": "BUFF", "c5game": "C5Game",
+                                }.get(provider, "Rynek CS2")
+                                prices[name] = amount
+                                price_sources[name] = source_label
+                                _STEAM_CACHE["cs2sh:price:" + name] = (
+                                    time.monotonic() + _CS2SH_CACHE_PRICE_TTL,
+                                    {"price": amount, "source": source_label},
+                                )
+                    elif response.status == 429:
+                        logger.warning("cs2.sh ograniczył zapytania cenowe (HTTP 429).")
+                    elif response.status in (401, 403):
+                        logger.error("cs2.sh odrzucił klucz API (HTTP %s).", response.status)
+                    else:
+                        logger.warning("cs2.sh zwrócił HTTP %s podczas pobierania cen.", response.status)
+        except Exception as exc:
+            logger.warning("Nie udało się pobrać cen awaryjnych z cs2.sh: %s", type(exc).__name__)
+
     if missing and not rate_limited:
         global _STEAM_429_COUNT, _STEAM_COOLDOWN_UNTIL
         _STEAM_429_COUNT = 0
         _STEAM_COOLDOWN_UNTIL = 0.0
-    return {"prices": prices, "price_labels": price_labels, "checked": len(missing), "currency": "EUR", "rate_limited": rate_limited}
+    return {
+        "prices": prices,
+        "price_labels": price_labels,
+        "price_sources": price_sources,
+        "checked": len(missing),
+        "currency": "EUR",
+        "rate_limited": rate_limited,
+        "fallback_configured": bool(CS2SH_API_KEY),
+    }

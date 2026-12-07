@@ -18,6 +18,7 @@ Prywatny, eksperymentalny most API pomiędzy WordPress PLN (InfinityFree) a Spon
    - `PLN_API_TOKEN` – długi losowy sekret, który sam wygenerujesz.
    - `SPOND_USERNAME` – e-mail konta Spond.
    - `SPOND_PASSWORD` – hasło konta Spond.
+   - `CS2SH_API_KEY` – opcjonalny klucz API z cs2.sh; używany wyłącznie jako awaryjne źródło cen, gdy Steam nie zwróci ceny.
 7. Zapisz zmiany i wykonaj redeploy, jeśli Render o to poprosi.
 
 ## Endpointy
@@ -62,3 +63,7 @@ Połączenie Steam OpenID nadal odbywa się oficjalnie przez Steam. Pobieranie e
 ### PLN Steam Inventory – język nazw przedmiotów
 
 Endpoint ekwipunku CS2 pobiera opisy ze Steam z parametrem `l=polish`. W odpowiedzi pole `name` zachowuje angielską nazwę rynkową do dopasowania cen, a pole `display_name` zawiera nazwę wyświetlaną w języku polskim. Po wdrożeniu tej wersji Render należy uruchomić odświeżenie ekwipunku w profilu, aby zastąpić poprzedni cache.
+
+### Awaryjne źródło cen CS2
+
+Jeśli Steam nie zwróci ceny (np. brak notowania lub HTTP 429), API może pobrać cenę z cs2.sh. W Render → Environment dodaj `CS2SH_API_KEY` z kluczem uzyskanym w cs2.sh. Usługa odpytuje maksymalnie pięć brakujących przedmiotów na synchronizację, wybiera najniższą dostępną cenę sprzedaży spośród Skinport, CSFloat, Youpin, BUFF i C5Game, zapisuje źródło oraz cache na 10 minut. Ceny Steam nadal mają pierwszeństwo i cache 12 godzin. Bez `CS2SH_API_KEY` dotychczasowe działanie Steam pozostaje bez zmian.
