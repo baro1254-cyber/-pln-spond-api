@@ -837,7 +837,7 @@ async def steam_inventory(
         descriptions: list[dict[str, Any]] = []
         last_assetid = ""
         for page in range(5):
-            params = {"l": "english", "count": "2000"}
+            params = {"l": "polish", "count": "2000"}
             if last_assetid:
                 params["start_assetid"] = last_assetid
             data = await _steam_get_json_locked(base_url, params)
@@ -878,6 +878,7 @@ async def steam_inventory(
                 rarity_color = rarity_fallbacks.get(rarity_name.lower(), "b0c3d9")
             items.append({
                 "name": str(desc["market_hash_name"]),
+                "display_name": str(desc.get("name") or desc["market_hash_name"]),
                 "type": str(desc.get("type") or "Przedmiot CS2"),
                 "icon": f"https://community.cloudflare.steamstatic.com/economy/image/{icon_path}/160fx160f",
                 "marketable": bool(desc.get("marketable")),

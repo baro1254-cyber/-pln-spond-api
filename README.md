@@ -57,3 +57,8 @@ Po zaktualizowaniu wtyczki PLN Steam Inventory do wersji 1.2.0 otwórz **Ustawie
 - dokładnie ten sam token, który jest zapisany w Render jako `PLN_API_TOKEN`.
 
 Połączenie Steam OpenID nadal odbywa się oficjalnie przez Steam. Pobieranie ekwipunku i cen rynkowych odbywa się przez Render.
+
+
+### PLN Steam Inventory – język nazw przedmiotów
+
+Endpoint ekwipunku CS2 pobiera opisy ze Steam z parametrem `l=polish`. W odpowiedzi pole `name` zachowuje angielską nazwę rynkową do dopasowania cen, a pole `display_name` zawiera nazwę wyświetlaną w języku polskim. Po wdrożeniu tej wersji Render należy uruchomić odświeżenie ekwipunku w profilu, aby zastąpić poprzedni cache.
