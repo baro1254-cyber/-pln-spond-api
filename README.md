@@ -105,3 +105,11 @@ Render environment:
 - Corrects the default ByMykel catalog URL to the hosted English inventory catalog (`en/inventory.json`).
 - The previous `pl/inventory.json` URL is not hosted by the upstream project and returned 404, so WOK items received only the neutral fallback rarity color.
 - Rarity names and hex colors are now available for matching items; WOK remains the inventory source and the metadata catalog is cached locally.
+
+
+## 1.3.5 — Exact CS2 catalogue matching
+- Uses the flat `skins_not_grouped.json` catalogue, with exact Steam `market_hash_name` variants and game rarity HEX colors.
+- Matches the full market name first; falls back to the base skin name only when an exact row is unavailable.
+- Optional `CS2_METADATA_PL_URL` can point to a Polish catalogue generated from a ByMykel fork (`LANGUAGES=pl`); localized names override English names while rarity and HEX colors remain sourced from game data.
+- The upstream hosted ByMykel API currently publishes only `en` and `zh-CN`; Polish output must be generated in a fork.
+- Catalogue cache remains 30 days; inventory source remains WOK primary with Steam fallback; market price fetching remains disabled.

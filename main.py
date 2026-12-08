@@ -753,7 +753,8 @@ _STEAM_INVENTORY_COOLDOWN_UNTIL = 0.0
 # A deliberate refresh request bypasses both local and WOK inventory caches.
 _STEAM_CACHE_INVENTORY_TTL = max(3600, int(os.getenv("STEAM_INVENTORY_CACHE_TTL", "2592000")))
 # Public CS2 item metadata (Polish names + rarity/color), cached locally.
-_CS2_META_URL = os.getenv("CS2_METADATA_URL", "https://raw.githubusercontent.com/ByMykel/CSGO-API/main/public/api/en/inventory.json").strip()
+_CS2_META_URL = os.getenv("CS2_METADATA_URL", "https://raw.githubusercontent.com/ByMykel/CSGO-API/main/public/api/en/skins_not_grouped.json").strip()
+_CS2_META_PL_URL = os.getenv("CS2_METADATA_PL_URL", "").strip()
 _CS2_META_CACHE: dict[str, Any] = {"expires": 0.0, "by_name": {}}
 _CS2_META_LOCK = asyncio.Lock()
 _CS2_META_TTL = max(3600, int(os.getenv("CS2_METADATA_CACHE_TTL", "2592000")))
@@ -853,19 +854,28 @@ def _cs2_market_base_name(value: Any) -> tuple[str, str]:
     return re.sub(r"\s+", " ", raw.lower().replace("™", "").replace("®", "")), wear_pl
 
 
+def _cs2_market_key(value: Any) -> str:
+    return re.sub(r"\s+", " ", str(value or "").strip()).casefold().replace("™", "").replace("®", "")
+
+
 def _cs2_metadata_entries(payload: Any) -> dict[str, dict[str, Any]]:
+    """Index catalogue rows by exact Steam market name and a base-name fallback."""
     result: dict[str, dict[str, Any]] = {}
     def visit(node: Any) -> None:
         if isinstance(node, dict):
             rarity = node.get("rarity") if isinstance(node.get("rarity"), dict) else {}
-            original = node.get("name_original") or node.get("market_hash_name") or node.get("market_hashname")
+            market_name = node.get("market_hash_name") or node.get("market_hashname")
+            original = node.get("name_original") or market_name or node.get("name")
             localized = node.get("name") or node.get("localized_name")
             color = str(rarity.get("color") or node.get("rarity_color") or "").strip().lstrip("#")
-            entry = {"display_name": str(localized or original or "").strip(), "rarity": str(rarity.get("name") or node.get("rarity_name") or "").strip(), "rarity_color": color.lower() if re.fullmatch(r"[0-9a-fA-F]{6}", color) else "", "type": str(node.get("type") or node.get("category") or "").strip()}
-            for candidate in (original, localized, node.get("market_hash_name")):
+            entry = {"display_name": str(localized or original or "").strip(), "rarity": str(rarity.get("name") or node.get("rarity_name") or "").strip(), "rarity_color": color.lower() if re.fullmatch(r"[0-9a-fA-F]{6}", color) else "", "type": str(node.get("type") or "").strip()}
+            if market_name:
+                exact_key = _cs2_market_key(market_name)
+                if exact_key: result["market:" + exact_key] = entry
+            for candidate in (original, localized, market_name):
                 if candidate:
-                    key, _ = _cs2_market_base_name(candidate)
-                    if key: result[key] = entry
+                    base_key, _ = _cs2_market_base_name(candidate)
+                    if base_key: result.setdefault("base:" + base_key, entry)
             for child in node.values():
                 if isinstance(child, (dict, list)): visit(child)
         elif isinstance(node, list):
@@ -886,10 +896,26 @@ async def _get_cs2_metadata(force_refresh: bool = False) -> dict[str, dict[str, 
                     if response.status != 200: raise RuntimeError(f"CS2 metadata HTTP {response.status}")
                     payload = await response.json(content_type=None)
             mapping = _cs2_metadata_entries(payload)
-            if not mapping: raise RuntimeError("Polska baza CS2 nie zawiera rozpoznawalnych wpisów")
+            if not mapping: raise RuntimeError("Katalog CS2 nie zawiera rozpoznawalnych wpisów")
+            # Optional Polish fork: localized names override EN, while rarity
+            # and HEX colors remain sourced from the upstream game catalogue.
+            if _CS2_META_PL_URL:
+                try:
+                    async with session.get(_CS2_META_PL_URL, headers={"Accept":"application/json"}) as response:
+                        if response.status != 200: raise RuntimeError(f"PL catalogue HTTP {response.status}")
+                        pl_payload = await response.json(content_type=None)
+                    pl_mapping = _cs2_metadata_entries(pl_payload)
+                    for key, pl_entry in pl_mapping.items():
+                        merged = dict(mapping.get(key, {}))
+                        if pl_entry.get("display_name"): merged["display_name"] = pl_entry["display_name"]
+                        if pl_entry.get("type"): merged["type"] = pl_entry["type"]
+                        mapping[key] = merged
+                    logger.info("Dołączono polskie nazwy katalogowe CS2: %s wpisów.", len(pl_mapping))
+                except Exception as pl_exc:
+                    logger.warning("Polski katalog CS2 niedostępny; pozostają nazwy bazowe: %s", pl_exc)
             _CS2_META_CACHE["by_name"] = mapping
             _CS2_META_CACHE["expires"] = time.monotonic() + _CS2_META_TTL
-            logger.info("Załadowano polską bazę metadanych CS2: %s wpisów.", len(mapping))
+            logger.info("Załadowano katalog metadanych CS2: %s wpisów.", len(mapping))
         except Exception as exc:
             logger.warning("Nie udało się odświeżyć polskiej bazy metadanych CS2: %s", exc)
             _CS2_META_CACHE["expires"] = time.monotonic() + 900
@@ -917,7 +943,7 @@ async def _normalize_wok_inventory(data: Any, steam_id: str, force_metadata_refr
         name = str(row.get("markethashname") or row.get("marketname") or row.get("name") or "").strip()
         if not name: continue
         base_key, wear_pl = _cs2_market_base_name(name)
-        meta = metadata.get(base_key, {})
+        meta = metadata.get("market:" + _cs2_market_key(name)) or metadata.get("base:" + base_key, {})
         localized = str(row.get("localized_name") or row.get("display_name_pl") or meta.get("display_name") or "").strip()
         display_name = localized + (f" ({wear_pl})" if wear_pl else "") if localized else str(row.get("marketname") or row.get("name") or name)
         icon_value = str(row.get("icon_url") or row.get("image_url") or row.get("icon") or row.get("image") or "").strip()
@@ -950,7 +976,7 @@ async def _wok_get_inventory(steam_id: str, force_refresh: bool = False) -> dict
     headers = {
         "Accept": "application/json",
         "Authorization": f"Bearer {_WOK_API_KEY}",
-        "User-Agent": "PLN-Steam-Inventory/1.3.4",
+        "User-Agent": "PLN-Steam-Inventory/1.3.5",
     }
     async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
         async with session.get(url, params=params) as response:
@@ -973,7 +999,7 @@ async def _steam_get_json_locked(url: str, params: dict[str, str] | None = None)
     timeout = aiohttp.ClientTimeout(total=25, connect=10)
     headers = {
         "Accept": "application/json",
-        "User-Agent": "Mozilla/5.0 (compatible; PLN-Steam-Inventory/1.3.4)",
+        "User-Agent": "Mozilla/5.0 (compatible; PLN-Steam-Inventory/1.3.5)",
     }
     async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
         async with session.get(url, params=params) as response:
