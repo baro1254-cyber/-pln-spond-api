@@ -18,7 +18,6 @@ Prywatny, eksperymentalny most API pomiędzy WordPress PLN (InfinityFree) a Spon
    - `PLN_API_TOKEN` – długi losowy sekret, który sam wygenerujesz.
    - `SPOND_USERNAME` – e-mail konta Spond.
    - `SPOND_PASSWORD` – hasło konta Spond.
-   - `CS2SH_API_KEY` – opcjonalny klucz API z cs2.sh; używany wyłącznie jako awaryjne źródło cen, gdy Steam nie zwróci ceny.
 7. Zapisz zmiany i wykonaj redeploy, jeśli Render o to poprosi.
 
 ## Endpointy
@@ -45,11 +44,11 @@ Darmowy Web Service zasypia po 15 minutach bezczynności, a pierwsze żądanie p
 
 Usługa udostępnia także dwa endpointy dla niezależnej wtyczki WordPress PLN Steam Inventory:
 - `GET /steam/inventory/{steam_id}` – pobiera publiczny ekwipunek CS2 i cache'uje go przez 30 minut.
-- `POST /steam/prices` – pobiera maksymalnie 5 brakujących cen rynkowych w EUR na jedno wywołanie; ceny są cache'owane przez 12 godzin.
+- `POST /steam/prices` – pozostawiony dla zgodności ze starszą wtyczką WordPress; zawsze zwraca pusty zestaw cen i nie wykonuje żadnych zapytań do źródeł cenowych.
 
 Oba endpointy wymagają tego samego nagłówka `X-PLN-Token`, co endpointy Spond. Nie trzeba dodawać nowych zmiennych Environment, jeśli `PLN_API_TOKEN` jest już ustawiony.
 
-Zapytania do Steam są serializowane. Po HTTP 429 Render respektuje `Retry-After`, a jeśli Steam go nie poda, stopniowo wydłuża przerwę od 15 minut do maksymalnie 24 godzin. Nie ma automatycznego obchodzenia limitów ani agresywnych ponowień. Cache jest pamięcią procesu Render i może zostać wyczyszczony po restarcie/usypianiu usługi.
+Zapytania o ekwipunek do Steam są serializowane. Po HTTP 429 Render respektuje nagłówek `Retry-After`, a jeśli Steam go nie poda, stosuje pięciominutową przerwę. Ceny rynkowe nie są pobierane. Cache jest pamięcią procesu Render i może zostać wyczyszczony po restarcie/usypianiu usługi.
 
 ### Konfiguracja w WordPressie
 
@@ -57,19 +56,13 @@ Po zaktualizowaniu wtyczki PLN Steam Inventory do wersji 1.2.0 otwórz **Ustawie
 - adres usługi Render, np. `https://pln-spond-api.onrender.com`
 - dokładnie ten sam token, który jest zapisany w Render jako `PLN_API_TOKEN`.
 
-Połączenie Steam OpenID nadal odbywa się oficjalnie przez Steam. Pobieranie ekwipunku i cen rynkowych odbywa się przez Render.
+Połączenie Steam OpenID nadal odbywa się oficjalnie przez Steam. Pobieranie ekwipunku odbywa się przez Render. Pobieranie cen z Steam Market oraz cs2.sh i innych marketplace'ów jest całkowicie wyłączone.
 
 
 ### PLN Steam Inventory – język nazw przedmiotów
 
-Endpoint ekwipunku CS2 pobiera opisy ze Steam z parametrem `l=polish`. W odpowiedzi pole `name` zachowuje angielską nazwę rynkową do dopasowania cen, a pole `display_name` zawiera nazwę wyświetlaną w języku polskim. Po wdrożeniu tej wersji Render należy uruchomić odświeżenie ekwipunku w profilu, aby zastąpić poprzedni cache.
+Endpoint ekwipunku CS2 pobiera opisy ze Steam z parametrem `l=polish`. W odpowiedzi pole `name` zachowuje nazwę rynkową przedmiotu, a pole `display_name` zawiera nazwę wyświetlaną w języku polskim. Po wdrożeniu tej wersji Render należy uruchomić odświeżenie ekwipunku w profilu, aby zastąpić poprzedni cache.
 
-### Awaryjne źródło cen CS2
+### Ceny rynkowe wyłączone
 
-Jeśli Steam nie zwróci ceny (np. brak notowania lub HTTP 429), API może pobrać cenę z cs2.sh. W Render → Environment dodaj `CS2SH_API_KEY` z kluczem uzyskanym w cs2.sh. Usługa odpytuje maksymalnie pięć brakujących przedmiotów na synchronizację, wybiera najniższą dostępną cenę sprzedaży spośród Skinport, CSFloat, Youpin, BUFF i C5Game, zapisuje źródło oraz cache na 10 minut. Ceny Steam nadal mają pierwszeństwo i cache 12 godzin. Bez `CS2SH_API_KEY` dotychczasowe działanie Steam pozostaje bez zmian.
-
-
-## Zmiany 1.2.5
-- Po HTTP 429 stosowany jest narastający backoff (5 min, 10 min, 20 min itd., maksymalnie 6 godzin), chyba że Steam poda własny `Retry-After`.
-- Przy odświeżaniu ekwipunku, jeśli istnieje wcześniejszy zapis, API zwraca go jako dane nieaktualne zamiast ukrywać ekwipunek z powodu HTTP 429.
-- Pusty cache nadal powoduje rzeczywistą próbę pobrania ze Steam; jeśli Steam odrzuci żądanie, API nie omija ograniczenia dostawcy.
+Proxy nie odpytuje Steam Market, cs2.sh ani żadnych innych źródeł cen. Endpoint `/steam/prices` pozostaje wyłącznie dla zgodności ze starszą wtyczką i zwraca puste dane. Pobieranie oraz cache ekwipunku CS2 działają niezależnie i pozostają aktywne.
