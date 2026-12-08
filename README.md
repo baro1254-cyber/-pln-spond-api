@@ -77,3 +77,16 @@ Proxy nie odpytuje Steam Market, cs2.sh ani żadnych innych źródeł cen. Endpo
 - Jeśli oba źródła zawiodą, zwracany jest ostatni poprawny wynik z oznaczeniem `stale=true`, o ile istnieje.
 - Lokalny cache domyślnie 24 godziny, aby ograniczyć zużycie limitu WOK Free Developer (1,000 zapytań / 30 dni). Można zmienić przez `STEAM_INVENTORY_CACHE_TTL`.
 - Pobieranie cen jest wyłączone; endpoint `/steam/prices` pozostaje zgodny ze starszym pluginem i zwraca puste zestawy cen.
+
+
+## 1.3.1 — WOK inventory response fix
+- Uses the documented `GET /v1/inventory?steam_id=...&game=cs2&top=0` endpoint.
+- Maps WOK's normalized `items[]` response into the existing PLN inventory response shape.
+- Treats `ok` and `empty` as valid states; private/limited/error states trigger the existing Steam fallback.
+- Drops all price/value fields before storing or returning inventory data.
+- Keeps `/steam/inventory/{steam_id}`, Steam fallback, and stale-cache behavior unchanged.
+
+Render environment:
+- `WOK_API_KEY` — WOK Bearer API key.
+- `WOK_BASE_URL` — optional, defaults to `https://woksteamapi.com`.
+- `STEAM_INVENTORY_CACHE_TTL` — local successful inventory cache in seconds; default 86400.

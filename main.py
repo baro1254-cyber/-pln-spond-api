@@ -839,37 +839,110 @@ def _normalize_steam_inventory(data: Any, steam_id: str, source: str) -> dict[st
     }
 
 
+def _normalize_wok_inventory(data: Any, steam_id: str) -> dict[str, Any]:
+    """Map WOK's normalized /v1/inventory response to the legacy PLN schema.
+
+    WOK returns grouped rows in `items`, not raw Steam `assets` and
+    `descriptions`. Price-related fields are deliberately ignored and never
+    copied into the PLN response or cache.
+    """
+    if not isinstance(data, dict):
+        raise ValueError("WOK nie zwrócił obiektu JSON.")
+
+    status = str(data.get("status") or "").lower()
+    if status not in {"ok", "empty"}:
+        detail = str(data.get("error") or data.get("detail") or status or "brak statusu")
+        raise RuntimeError(f"WOK inventory status={status or 'unknown'}: {detail[:180]}")
+
+    rows = data.get("items")
+    if rows is None:
+        rows = []
+    if not isinstance(rows, list):
+        raise ValueError("WOK zwrócił nieprawidłową listę items.")
+
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("markethashname") or row.get("marketname") or row.get("name") or "").strip()
+        if not name:
+            continue
+
+        # The current WOK schema may expose an image field on some rows.
+        # Preserve a supplied full URL; otherwise build the Steam economy URL
+        # only when an actual icon path is present.
+        icon_value = str(
+            row.get("icon_url") or row.get("image_url") or row.get("icon") or row.get("image") or ""
+        ).strip()
+        icon_url = ""
+        if icon_value.startswith(("https://", "http://")):
+            icon_url = icon_value
+        elif icon_value:
+            icon_path = quote(icon_value.lstrip("/"), safe="/")
+            icon_url = f"https://community.cloudflare.steamstatic.com/economy/image/{icon_path}/160fx160f"
+
+        try:
+            amount = max(1, int(row.get("count", row.get("amount", 1)) or 1))
+        except (TypeError, ValueError):
+            amount = 1
+
+        # Drop all pricing/value fields from WOK rows. PLN's inventory
+        # endpoint remains compatible with the existing WordPress plugin.
+        items.append({
+            "name": name,
+            "display_name": str(row.get("marketname") or row.get("name") or name),
+            "type": str(row.get("type") or "Przedmiot CS2"),
+            "icon": icon_url,
+            "marketable": bool(row.get("marketable", False)),
+            "tradable": bool(row.get("tradable", False)),
+            "rarity": str(row.get("rarity") or ""),
+            "rarity_color": str(row.get("rarity_color") or "b0c3d9").lower(),
+            "classid": str(row.get("classid") or ""),
+            "instanceid": str(row.get("instanceid") or "0"),
+            "amount": amount,
+        })
+
+    return {
+        "items": items,
+        "count": len(items),
+        "updated": int(time.time()),
+        "steam_id": steam_id,
+        "error": "",
+        "source": "wok",
+        "wok_status": status,
+        "total_items": int(data.get("items_total") or sum(item["amount"] for item in items)),
+    }
+
+
 async def _wok_get_inventory(steam_id: str) -> dict[str, Any]:
     if not _WOK_API_KEY:
         raise RuntimeError("Brak WOK_API_KEY w zmiennych środowiskowych Render.")
-    url = f"{_WOK_BASE_URL}/steam/api/inventory"
+    # Current WOK contract: normalized grouped items in `items`; parse=0 is
+    # not a supported raw-assets mode for this endpoint.
+    url = f"{_WOK_BASE_URL}/v1/inventory"
     params = {
         "steam_id": steam_id,
         "game": "cs2",
-        "parse": "0",       # raw Steam response: no enriched price fields
-        "group": "0",
-        "language": "polish",
+        "top": "0",
     }
     timeout = aiohttp.ClientTimeout(total=35, connect=10)
     headers = {
         "Accept": "application/json",
         "Authorization": f"Bearer {_WOK_API_KEY}",
-        "User-Agent": "PLN-Steam-Inventory/1.3.0",
+        "User-Agent": "PLN-Steam-Inventory/1.3.1",
     }
     async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
         async with session.get(url, params=params) as response:
             if response.status != 200:
                 body = (await response.text())[:300]
-                raise RuntimeError(f"WOK HTTP {response.status}: {body}")
+                retry_after = response.headers.get("Retry-After")
+                suffix = f" (Retry-After: {retry_after})" if retry_after else ""
+                raise RuntimeError(f"WOK HTTP {response.status}{suffix}: {body}")
             try:
                 data = await response.json(content_type=None)
             except Exception as exc:
                 raise RuntimeError("WOK zwrócił nieprawidłowy JSON.") from exc
-            # WOK compatibility endpoint can report an application error in a
-            # 200 response; require the raw Steam assets/descriptions structure.
-            if isinstance(data, dict) and data.get("error"):
-                raise RuntimeError(f"WOK: {str(data.get('error'))[:220]}")
-            return _normalize_steam_inventory(data, steam_id, "wok")
+            return _normalize_wok_inventory(data, steam_id)
 
 
 async def _steam_get_json_locked(url: str, params: dict[str, str] | None = None) -> Any:
@@ -879,7 +952,7 @@ async def _steam_get_json_locked(url: str, params: dict[str, str] | None = None)
     timeout = aiohttp.ClientTimeout(total=25, connect=10)
     headers = {
         "Accept": "application/json",
-        "User-Agent": "Mozilla/5.0 (compatible; PLN-Steam-Inventory/1.3.0)",
+        "User-Agent": "Mozilla/5.0 (compatible; PLN-Steam-Inventory/1.3.1)",
     }
     async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
         async with session.get(url, params=params) as response:
