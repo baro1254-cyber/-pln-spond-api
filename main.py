@@ -749,14 +749,14 @@ _WOK_BASE_URL = os.getenv("WOK_BASE_URL", "https://woksteamapi.com").rstrip("/")
 _STEAM_CACHE: dict[str, tuple[float, Any]] = {}
 _STEAM_LOCK = asyncio.Lock()
 _STEAM_INVENTORY_COOLDOWN_UNTIL = 0.0
-# WOK Free Developer quota is limited. Keep a successful inventory locally
-# for 24 hours so page views do not consume repeated WOK quota units.
-_STEAM_CACHE_INVENTORY_TTL = max(3600, int(os.getenv("STEAM_INVENTORY_CACHE_TTL", "86400")))
+# Keep inventory and static CS2 metadata for 30 days by default.
+# A deliberate refresh request bypasses both local and WOK inventory caches.
+_STEAM_CACHE_INVENTORY_TTL = max(3600, int(os.getenv("STEAM_INVENTORY_CACHE_TTL", "2592000")))
 # Public CS2 item metadata (Polish names + rarity/color), cached locally.
 _CS2_META_URL = os.getenv("CS2_METADATA_URL", "https://raw.githubusercontent.com/ByMykel/CSGO-API/main/public/api/pl/inventory.json").strip()
 _CS2_META_CACHE: dict[str, Any] = {"expires": 0.0, "by_name": {}}
 _CS2_META_LOCK = asyncio.Lock()
-_CS2_META_TTL = max(3600, int(os.getenv("CS2_METADATA_CACHE_TTL", "86400")))
+_CS2_META_TTL = max(3600, int(os.getenv("CS2_METADATA_CACHE_TTL", "2592000")))
 
 
 def _steam_retry_after(response: Any, fallback: int) -> int:
@@ -874,11 +874,11 @@ def _cs2_metadata_entries(payload: Any) -> dict[str, dict[str, Any]]:
     return result
 
 
-async def _get_cs2_metadata() -> dict[str, dict[str, Any]]:
+async def _get_cs2_metadata(force_refresh: bool = False) -> dict[str, dict[str, Any]]:
     now = time.monotonic()
-    if _CS2_META_CACHE.get("expires", 0) > now: return _CS2_META_CACHE.get("by_name", {})
+    if not force_refresh and _CS2_META_CACHE.get("expires", 0) > now: return _CS2_META_CACHE.get("by_name", {})
     async with _CS2_META_LOCK:
-        if _CS2_META_CACHE.get("expires", 0) > time.monotonic(): return _CS2_META_CACHE.get("by_name", {})
+        if not force_refresh and _CS2_META_CACHE.get("expires", 0) > time.monotonic(): return _CS2_META_CACHE.get("by_name", {})
         try:
             timeout = aiohttp.ClientTimeout(total=20, connect=8)
             async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -902,7 +902,7 @@ def _translate_cs2_type(value: Any) -> str:
     return mapping.get(raw.lower(), raw or "Przedmiot CS2")
 
 
-async def _normalize_wok_inventory(data: Any, steam_id: str) -> dict[str, Any]:
+async def _normalize_wok_inventory(data: Any, steam_id: str, force_metadata_refresh: bool = False) -> dict[str, Any]:
     if not isinstance(data, dict): raise ValueError("WOK nie zwrócił obiektu JSON.")
     status = str(data.get("status") or "").lower()
     if status not in {"ok", "empty"}:
@@ -910,7 +910,7 @@ async def _normalize_wok_inventory(data: Any, steam_id: str) -> dict[str, Any]:
         raise RuntimeError(f"WOK inventory status={status or 'unknown'}: {detail[:180]}")
     rows = data.get("items") or []
     if not isinstance(rows, list): raise ValueError("WOK zwrócił nieprawidłową listę items.")
-    metadata = await _get_cs2_metadata()
+    metadata = await _get_cs2_metadata(force_refresh=force_metadata_refresh)
     items: list[dict[str, Any]] = []
     for row in rows:
         if not isinstance(row, dict): continue
@@ -933,7 +933,7 @@ async def _normalize_wok_inventory(data: Any, steam_id: str) -> dict[str, Any]:
     return {"items":items,"count":len(items),"updated":int(time.time()),"steam_id":steam_id,"error":"","source":"wok","wok_status":status,"total_items":int(data.get("items_total") or sum(item["amount"] for item in items))}
 
 
-async def _wok_get_inventory(steam_id: str) -> dict[str, Any]:
+async def _wok_get_inventory(steam_id: str, force_refresh: bool = False) -> dict[str, Any]:
     if not _WOK_API_KEY:
         raise RuntimeError("Brak WOK_API_KEY w zmiennych środowiskowych Render.")
     # Current WOK contract: normalized grouped items in `items`; parse=0 is
@@ -944,11 +944,13 @@ async def _wok_get_inventory(steam_id: str) -> dict[str, Any]:
         "game": "cs2",
         "top": "0",
     }
+    if force_refresh:
+        params["no_cache"] = "1"
     timeout = aiohttp.ClientTimeout(total=35, connect=10)
     headers = {
         "Accept": "application/json",
         "Authorization": f"Bearer {_WOK_API_KEY}",
-        "User-Agent": "PLN-Steam-Inventory/1.3.2",
+        "User-Agent": "PLN-Steam-Inventory/1.3.3",
     }
     async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
         async with session.get(url, params=params) as response:
@@ -961,7 +963,7 @@ async def _wok_get_inventory(steam_id: str) -> dict[str, Any]:
                 data = await response.json(content_type=None)
             except Exception as exc:
                 raise RuntimeError("WOK zwrócił nieprawidłowy JSON.") from exc
-            return await _normalize_wok_inventory(data, steam_id)
+            return await _normalize_wok_inventory(data, steam_id, force_metadata_refresh=force_refresh)
 
 
 async def _steam_get_json_locked(url: str, params: dict[str, str] | None = None) -> Any:
@@ -971,7 +973,7 @@ async def _steam_get_json_locked(url: str, params: dict[str, str] | None = None)
     timeout = aiohttp.ClientTimeout(total=25, connect=10)
     headers = {
         "Accept": "application/json",
-        "User-Agent": "Mozilla/5.0 (compatible; PLN-Steam-Inventory/1.3.2)",
+        "User-Agent": "Mozilla/5.0 (compatible; PLN-Steam-Inventory/1.3.3)",
     }
     async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
         async with session.get(url, params=params) as response:
@@ -1015,6 +1017,7 @@ async def _steam_fallback_inventory(steam_id: str) -> dict[str, Any]:
 async def steam_inventory(
     steam_id: str,
     x_pln_token: str | None = Header(default=None),
+    refresh: bool = Query(default=False, description="Wymuś ponowne pobranie ekwipunku i metadanych"),
 ):
     """Fetch CS2 inventory: WOK primary, direct Steam fallback, stale cache last."""
     require_token(x_pln_token)
@@ -1023,19 +1026,19 @@ async def steam_inventory(
     cache_key = f"steam:inventory:{steam_id}"
     now = time.monotonic()
     cached = _STEAM_CACHE.get(cache_key)
-    if cached and cached[0] > now:
+    if not refresh and cached and cached[0] > now:
         return cached[1]
 
     async with _STEAM_LOCK:
         now = time.monotonic()
         cached = _STEAM_CACHE.get(cache_key)
-        if cached and cached[0] > now:
+        if not refresh and cached and cached[0] > now:
             return cached[1]
         stale_result = cached[1] if cached else None
 
         wok_error = ""
         try:
-            result = await _wok_get_inventory(steam_id)
+            result = await _wok_get_inventory(steam_id, force_refresh=refresh)
             _STEAM_CACHE[cache_key] = (time.monotonic() + _STEAM_CACHE_INVENTORY_TTL, result)
             logger.info("Ekwipunek %s pobrany przez WOK (%s przedmiotów).", steam_id, result["count"])
             return result

@@ -92,7 +92,7 @@ Render environment:
 - `STEAM_INVENTORY_CACHE_TTL` — local successful inventory cache in seconds; default 86400.
 
 
-## 1.3.2 — Polish CS2 names and rarity borders
+## 1.3.3 — Polish CS2 names and rarity borders
 - Enriches WOK inventory rows from a cached Polish CS2 item catalog (ByMykel/CSGO-API).
 - Matches market names, adds localized display names, rarity labels and rarity hex colors where the catalog has a match.
 - Translates common item categories to Polish.
