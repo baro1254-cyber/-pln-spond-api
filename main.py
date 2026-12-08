@@ -814,8 +814,8 @@ def _normalize_steam_inventory(data: Any, steam_id: str, source: str) -> dict[st
                 "mil-spec grade": "4b69ff", "restricted": "8847ff",
                 "classified": "d32ce6", "covert": "eb4b4b", "contraband": "e4ae39",
                 "konsumencka": "b0c3d9", "przemysłowa": "5e98d9",
-                "wojskowa": "4b69ff", "spoza obiegu": "8847ff",
-                "tajna": "d32ce6", "ukryta": "eb4b4b", "kontrabanda": "e4ae39",
+                "wojskowa": "4b69ff", "ograniczona": "8847ff", "poufna": "d32ce6",
+                "tajna": "eb4b4b", "ukryta": "eb4b4b", "kontrabanda": "e4ae39",
             }
             rarity_color = rarity_fallbacks.get(rarity_name.lower(), "b0c3d9")
         try:
@@ -928,6 +928,27 @@ def _translate_cs2_type(value: Any) -> str:
     return mapping.get(raw.lower(), raw or "Przedmiot CS2")
 
 
+def _canonical_cs2_rarity_color(rarity: Any, supplied_color: Any = "") -> str:
+    """Return canonical CS2 rarity HEX, overriding inconsistent source colors."""
+    key = str(rarity or "").strip().casefold()
+    # English game rarity names and Polish localized equivalents/aliases.
+    canonical = {
+        "covert": "eb4b4b", "tajna": "eb4b4b", "ukryta": "eb4b4b",
+        "classified": "d32ce6", "poufna": "d32ce6",
+        "restricted": "8847ff", "ograniczona": "8847ff",
+        "mil-spec grade": "4b69ff", "mil spec grade": "4b69ff",
+        "mil-spec": "4b69ff", "mil spec": "4b69ff", "wojskowa": "4b69ff",
+    }
+    if key in canonical:
+        return canonical[key]
+    # Some sources append a descriptor around the rarity label.
+    for label, color in canonical.items():
+        if re.search(r"(?<![a-ząćęłńóśźż])" + re.escape(label) + r"(?![a-ząćęłńóśźż])", key):
+            return color
+    color = str(supplied_color or "").strip().lstrip("#").lower()
+    return color if re.fullmatch(r"[0-9a-f]{6}", color) else "b0c3d9"
+
+
 async def _normalize_wok_inventory(data: Any, steam_id: str, force_metadata_refresh: bool = False) -> dict[str, Any]:
     if not isinstance(data, dict): raise ValueError("WOK nie zwrócił obiektu JSON.")
     status = str(data.get("status") or "").lower()
@@ -953,8 +974,9 @@ async def _normalize_wok_inventory(data: Any, steam_id: str, force_metadata_refr
         try: amount = max(1, int(row.get("count", row.get("amount", 1)) or 1))
         except (TypeError, ValueError): amount = 1
         rarity = str(row.get("rarity") or meta.get("rarity") or "").strip()
-        rarity_color = str(row.get("rarity_color") or meta.get("rarity_color") or "").strip().lstrip("#")
-        if not re.fullmatch(r"[0-9a-fA-F]{6}", rarity_color): rarity_color = "b0c3d9"
+        rarity_color = _canonical_cs2_rarity_color(
+            rarity, row.get("rarity_color") or meta.get("rarity_color") or ""
+        )
         items.append({"name":name,"display_name":display_name,"type":_translate_cs2_type(row.get("type") or meta.get("type")),"icon":icon_url,"marketable":bool(row.get("marketable",False)),"tradable":bool(row.get("tradable",False)),"rarity":rarity,"rarity_color":rarity_color.lower(),"classid":str(row.get("classid") or ""),"instanceid":str(row.get("instanceid") or "0"),"amount":amount})
     return {"items":items,"count":len(items),"updated":int(time.time()),"steam_id":steam_id,"error":"","source":"wok","wok_status":status,"total_items":int(data.get("items_total") or sum(item["amount"] for item in items))}
 
