@@ -740,13 +740,18 @@ async def change_response(
 
 # ---------------------------------------------------------------------------
 # PLN Steam Inventory proxy
-# Steam traffic is sent from Render rather than the InfinityFree WordPress host.
-# Requests are serialized, cached, and globally paused after HTTP 429.
+# WOK is the primary provider; direct Steam is a fallback only.
+# WOK's compatibility endpoint with parse=0 returns the raw Steam inventory
+# structure, allowing us to reuse the existing item normalizer without prices.
 # ---------------------------------------------------------------------------
+_WOK_API_KEY = os.getenv("WOK_API_KEY", "").strip()
+_WOK_BASE_URL = os.getenv("WOK_BASE_URL", "https://woksteamapi.com").rstrip("/")
 _STEAM_CACHE: dict[str, tuple[float, Any]] = {}
 _STEAM_LOCK = asyncio.Lock()
 _STEAM_INVENTORY_COOLDOWN_UNTIL = 0.0
-_STEAM_CACHE_INVENTORY_TTL = 1800
+# WOK Free Developer quota is limited. Keep a successful inventory locally
+# for 24 hours so page views do not consume repeated WOK quota units.
+_STEAM_CACHE_INVENTORY_TTL = max(3600, int(os.getenv("STEAM_INVENTORY_CACHE_TTL", "86400")))
 
 
 def _steam_retry_after(response: Any, fallback: int) -> int:
@@ -775,35 +780,143 @@ def _steam_check_cooldown() -> None:
         )
 
 
+def _normalize_steam_inventory(data: Any, steam_id: str, source: str) -> dict[str, Any]:
+    if not isinstance(data, dict) or not isinstance(data.get("assets"), list):
+        raise ValueError("Źródło nie zwróciło surowej listy assets.")
+    assets = data.get("assets") or []
+    descriptions = data.get("descriptions") or []
+    desc_map = {
+        f"{d.get('classid', '')}_{d.get('instanceid', '0')}": d
+        for d in descriptions if isinstance(d, dict)
+    }
+    items: list[dict[str, Any]] = []
+    for asset in assets:
+        if not isinstance(asset, dict):
+            continue
+        desc_key = f"{asset.get('classid', '')}_{asset.get('instanceid', '0')}"
+        desc = desc_map.get(desc_key)
+        if not desc or not desc.get("market_hash_name") or not desc.get("icon_url"):
+            continue
+        icon_path = quote(str(desc["icon_url"]).lstrip("/"), safe="/")
+        rarity_tag = next((tag for tag in (desc.get("tags") or [])
+                           if isinstance(tag, dict) and str(tag.get("category", "")).lower() == "rarity"), {})
+        rarity_name = str(rarity_tag.get("localized_name") or rarity_tag.get("name") or "")
+        rarity_color = str(rarity_tag.get("color") or "")
+        if not re.fullmatch(r"[0-9a-fA-F]{6}", rarity_color):
+            rarity_fallbacks = {
+                "consumer grade": "b0c3d9", "industrial grade": "5e98d9",
+                "mil-spec grade": "4b69ff", "restricted": "8847ff",
+                "classified": "d32ce6", "covert": "eb4b4b", "contraband": "e4ae39",
+                "konsumencka": "b0c3d9", "przemysłowa": "5e98d9",
+                "wojskowa": "4b69ff", "spoza obiegu": "8847ff",
+                "tajna": "d32ce6", "ukryta": "eb4b4b", "kontrabanda": "e4ae39",
+            }
+            rarity_color = rarity_fallbacks.get(rarity_name.lower(), "b0c3d9")
+        try:
+            amount = max(1, int(asset.get("amount", 1) or 1))
+        except (TypeError, ValueError):
+            amount = 1
+        items.append({
+            "name": str(desc["market_hash_name"]),
+            "display_name": str(desc.get("name") or desc["market_hash_name"]),
+            "type": str(desc.get("type") or "Przedmiot CS2"),
+            "icon": f"https://community.cloudflare.steamstatic.com/economy/image/{icon_path}/160fx160f",
+            "marketable": bool(desc.get("marketable")),
+            "tradable": bool(desc.get("tradable")),
+            "rarity": rarity_name,
+            "rarity_color": rarity_color.lower(),
+            "classid": str(asset.get("classid", "")),
+            "instanceid": str(asset.get("instanceid", "0")),
+            "amount": amount,
+        })
+    return {
+        "items": items,
+        "count": len(items),
+        "updated": int(time.time()),
+        "steam_id": steam_id,
+        "error": "",
+        "source": source,
+    }
+
+
+async def _wok_get_inventory(steam_id: str) -> dict[str, Any]:
+    if not _WOK_API_KEY:
+        raise RuntimeError("Brak WOK_API_KEY w zmiennych środowiskowych Render.")
+    url = f"{_WOK_BASE_URL}/steam/api/inventory"
+    params = {
+        "steam_id": steam_id,
+        "game": "cs2",
+        "parse": "0",       # raw Steam response: no enriched price fields
+        "group": "0",
+        "language": "polish",
+    }
+    timeout = aiohttp.ClientTimeout(total=35, connect=10)
+    headers = {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {_WOK_API_KEY}",
+        "User-Agent": "PLN-Steam-Inventory/1.3.0",
+    }
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+        async with session.get(url, params=params) as response:
+            if response.status != 200:
+                body = (await response.text())[:300]
+                raise RuntimeError(f"WOK HTTP {response.status}: {body}")
+            try:
+                data = await response.json(content_type=None)
+            except Exception as exc:
+                raise RuntimeError("WOK zwrócił nieprawidłowy JSON.") from exc
+            # WOK compatibility endpoint can report an application error in a
+            # 200 response; require the raw Steam assets/descriptions structure.
+            if isinstance(data, dict) and data.get("error"):
+                raise RuntimeError(f"WOK: {str(data.get('error'))[:220]}")
+            return _normalize_steam_inventory(data, steam_id, "wok")
+
+
 async def _steam_get_json_locked(url: str, params: dict[str, str] | None = None) -> Any:
-    """Caller must hold _STEAM_LOCK. Used only for inventory requests."""
+    """Caller must hold _STEAM_LOCK. Used only for fallback inventory requests."""
     global _STEAM_INVENTORY_COOLDOWN_UNTIL
     _steam_check_cooldown()
     timeout = aiohttp.ClientTimeout(total=25, connect=10)
     headers = {
         "Accept": "application/json",
-        "User-Agent": "Mozilla/5.0 (compatible; PLN-Steam-Inventory/1.2.6)",
+        "User-Agent": "Mozilla/5.0 (compatible; PLN-Steam-Inventory/1.3.0)",
     }
     async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
         async with session.get(url, params=params) as response:
             if response.status == 429:
                 cooldown = _steam_retry_after(response, 300)
                 _STEAM_INVENTORY_COOLDOWN_UNTIL = time.monotonic() + cooldown
-                logger.warning("Steam HTTP 429 (inventory); wstrzymuję pobieranie ekwipunku na %s s.", cooldown)
-                raise HTTPException(
-                    status_code=429,
-                    detail=f"Steam ograniczył liczbę zapytań. Render wstrzymał kolejne próby na {cooldown} s.",
-                    headers={"Retry-After": str(cooldown)},
-                )
+                logger.warning("Steam HTTP 429 (fallback inventory); wstrzymuję pobieranie na %s s.", cooldown)
+                raise RuntimeError(f"Steam HTTP 429; ponowna próba za {cooldown} s.")
             if response.status == 403:
-                raise HTTPException(status_code=403, detail="Steam odrzucił dostęp do ekwipunku. Sprawdź publiczną widoczność ekwipunku.")
+                raise RuntimeError("Steam odrzucił dostęp — ekwipunek może być prywatny.")
             if response.status != 200:
-                body = (await response.text())[:250]
-                raise HTTPException(status_code=502, detail=f"Steam HTTP {response.status}: {body}")
+                body = (await response.text())[:220]
+                raise RuntimeError(f"Steam HTTP {response.status}: {body}")
             try:
                 return await response.json(content_type=None)
             except Exception as exc:
-                raise HTTPException(status_code=502, detail="Steam zwrócił nieprawidłową odpowiedź JSON.") from exc
+                raise RuntimeError("Steam zwrócił nieprawidłowy JSON.") from exc
+
+
+async def _steam_fallback_inventory(steam_id: str) -> dict[str, Any]:
+    base_url = f"https://steamcommunity.com/inventory/{steam_id}/730/2"
+    assets: list[dict[str, Any]] = []
+    descriptions: list[dict[str, Any]] = []
+    last_assetid = ""
+    for _page in range(5):
+        params = {"l": "polish", "count": "2000"}
+        if last_assetid:
+            params["start_assetid"] = last_assetid
+        data = await _steam_get_json_locked(base_url, params)
+        if not isinstance(data, dict) or "assets" not in data:
+            raise RuntimeError("Steam nie zwrócił prawidłowych danych ekwipunku.")
+        assets.extend(data.get("assets") or [])
+        descriptions.extend(data.get("descriptions") or [])
+        if not data.get("more_items") or not data.get("last_assetid"):
+            break
+        last_assetid = str(data["last_assetid"])
+    return _normalize_steam_inventory({"assets": assets, "descriptions": descriptions}, steam_id, "steam")
 
 
 @app.get("/steam/inventory/{steam_id}")
@@ -811,7 +924,7 @@ async def steam_inventory(
     steam_id: str,
     x_pln_token: str | None = Header(default=None),
 ):
-    """Fetch and cache a public CS2 inventory through Render."""
+    """Fetch CS2 inventory: WOK primary, direct Steam fallback, stale cache last."""
     require_token(x_pln_token)
     if not re.fullmatch(r"7656119[0-9]{10}", steam_id):
         raise HTTPException(status_code=400, detail="Nieprawidłowy SteamID64.")
@@ -826,76 +939,35 @@ async def steam_inventory(
         cached = _STEAM_CACHE.get(cache_key)
         if cached and cached[0] > now:
             return cached[1]
+        stale_result = cached[1] if cached else None
 
-        base_url = f"https://steamcommunity.com/inventory/{steam_id}/730/2"
-        assets: list[dict[str, Any]] = []
-        descriptions: list[dict[str, Any]] = []
-        last_assetid = ""
-        for page in range(5):
-            params = {"l": "polish", "count": "2000"}
-            if last_assetid:
-                params["start_assetid"] = last_assetid
-            data = await _steam_get_json_locked(base_url, params)
-            if not isinstance(data, dict) or "assets" not in data:
-                raise HTTPException(status_code=502, detail="Steam nie zwrócił prawidłowych danych ekwipunku.")
-            assets.extend(data.get("assets") or [])
-            descriptions.extend(data.get("descriptions") or [])
-            if not data.get("more_items") or not data.get("last_assetid"):
-                break
-            last_assetid = str(data["last_assetid"])
+        wok_error = ""
+        try:
+            result = await _wok_get_inventory(steam_id)
+            _STEAM_CACHE[cache_key] = (time.monotonic() + _STEAM_CACHE_INVENTORY_TTL, result)
+            logger.info("Ekwipunek %s pobrany przez WOK (%s przedmiotów).", steam_id, result["count"])
+            return result
+        except Exception as exc:
+            wok_error = f"WOK: {type(exc).__name__}: {str(exc)[:220]}"
+            logger.warning("WOK nie pobrał ekwipunku %s; uruchamiam fallback Steam. Powód: %s", steam_id, wok_error)
 
-        desc_map = {
-            f"{d.get('classid', '')}_{d.get('instanceid', '0')}": d
-            for d in descriptions if isinstance(d, dict)
-        }
-        items: list[dict[str, Any]] = []
-        for asset in assets:
-            if not isinstance(asset, dict):
-                continue
-            desc_key = f"{asset.get('classid', '')}_{asset.get('instanceid', '0')}"
-            desc = desc_map.get(desc_key)
-            if not desc or not desc.get("market_hash_name") or not desc.get("icon_url"):
-                continue
-            icon_path = quote(str(desc["icon_url"]).lstrip("/"), safe="/")
-            rarity_tag = next((tag for tag in (desc.get("tags") or [])
-                               if isinstance(tag, dict) and str(tag.get("category", "")).lower() == "rarity"), {})
-            rarity_name = str(rarity_tag.get("localized_name") or rarity_tag.get("name") or "")
-            rarity_color = str(rarity_tag.get("color") or "")
-            if not re.fullmatch(r"[0-9a-fA-F]{6}", rarity_color):
-                rarity_fallbacks = {
-                    "consumer grade": "b0c3d9", "industrial grade": "5e98d9",
-                    "mil-spec grade": "4b69ff", "restricted": "8847ff",
-                    "classified": "d32ce6", "covert": "eb4b4b", "contraband": "e4ae39",
-                    "konsumencka": "b0c3d9", "przemysłowa": "5e98d9",
-                    "wojskowa": "4b69ff", "spoza obiegu": "8847ff",
-                    "tajna": "d32ce6", "ukryta": "eb4b4b", "kontrabanda": "e4ae39",
-                }
-                rarity_color = rarity_fallbacks.get(rarity_name.lower(), "b0c3d9")
-            items.append({
-                "name": str(desc["market_hash_name"]),
-                "display_name": str(desc.get("name") or desc["market_hash_name"]),
-                "type": str(desc.get("type") or "Przedmiot CS2"),
-                "icon": f"https://community.cloudflare.steamstatic.com/economy/image/{icon_path}/160fx160f",
-                "marketable": bool(desc.get("marketable")),
-                "tradable": bool(desc.get("tradable")),
-                "rarity": rarity_name,
-                "rarity_color": rarity_color.lower(),
-                "classid": str(asset.get("classid", "")),
-                "instanceid": str(asset.get("instanceid", "0")),
-                "amount": max(1, int(asset.get("amount", 1) or 1)),
-            })
-        result = {
-            "items": items,
-            "count": len(items),
-            "updated": int(time.time()),
-            "steam_id": steam_id,
-            "error": "",
-        }
-        _STEAM_CACHE[cache_key] = (time.monotonic() + _STEAM_CACHE_INVENTORY_TTL, result)
-        global _STEAM_INVENTORY_COOLDOWN_UNTIL
-        _STEAM_INVENTORY_COOLDOWN_UNTIL = 0.0
-        return result
-
+        try:
+            result = await _steam_fallback_inventory(steam_id)
+            result["fallback_reason"] = wok_error
+            _STEAM_CACHE[cache_key] = (time.monotonic() + _STEAM_CACHE_INVENTORY_TTL, result)
+            logger.info("Ekwipunek %s pobrany awaryjnie bezpośrednio ze Steam (%s przedmiotów).", steam_id, result["count"])
+            return result
+        except Exception as steam_exc:
+            logger.warning("Nie udało się pobrać ekwipunku %s ani przez WOK, ani Steam: %s", steam_id, steam_exc)
+            if stale_result is not None:
+                stale = dict(stale_result)
+                stale["stale"] = True
+                stale["fallback_reason"] = f"{wok_error}; Steam: {str(steam_exc)[:180]}"
+                return stale
+            raise HTTPException(
+                status_code=502,
+                detail=f"Nie udało się pobrać ekwipunku przez WOK ani Steam. {wok_error}; Steam: {str(steam_exc)[:180]}",
+            ) from steam_exc
 
 
 @app.post("/steam/prices")

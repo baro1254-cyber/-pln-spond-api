@@ -66,3 +66,14 @@ Endpoint ekwipunku CS2 pobiera opisy ze Steam z parametrem `l=polish`. W odpowie
 ### Ceny rynkowe wyłączone
 
 Proxy nie odpytuje Steam Market, cs2.sh ani żadnych innych źródeł cen. Endpoint `/steam/prices` pozostaje wyłącznie dla zgodności ze starszą wtyczką i zwraca puste dane. Pobieranie oraz cache ekwipunku CS2 działają niezależnie i pozostają aktywne.
+
+
+## Steam Inventory – WOK primary (1.3.0)
+
+- Ustaw `WOK_API_KEY` w Render (Environment). Nie umieszczaj klucza w GitHub ani w WordPress.
+- Endpoint WordPress pozostaje bez zmian: `GET /steam/inventory/{steam_id}` z `X-PLN-TOKEN`.
+- Główne źródło: `https://woksteamapi.com/steam/api/inventory` z `Authorization: Bearer ...`, `game=cs2`, `parse=0`, `group=0`, `language=polish`. Tryb `parse=0` pobiera surowe dane Steam bez wzbogacania o ceny.
+- Źródło zastępcze: publiczny endpoint Steam Community, wyłącznie gdy WOK nie powiedzie się. Błędy 429 Steam uruchamiają cooldown.
+- Jeśli oba źródła zawiodą, zwracany jest ostatni poprawny wynik z oznaczeniem `stale=true`, o ile istnieje.
+- Lokalny cache domyślnie 24 godziny, aby ograniczyć zużycie limitu WOK Free Developer (1,000 zapytań / 30 dni). Można zmienić przez `STEAM_INVENTORY_CACHE_TTL`.
+- Pobieranie cen jest wyłączone; endpoint `/steam/prices` pozostaje zgodny ze starszym pluginem i zwraca puste zestawy cen.
