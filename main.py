@@ -752,6 +752,11 @@ _STEAM_INVENTORY_COOLDOWN_UNTIL = 0.0
 # WOK Free Developer quota is limited. Keep a successful inventory locally
 # for 24 hours so page views do not consume repeated WOK quota units.
 _STEAM_CACHE_INVENTORY_TTL = max(3600, int(os.getenv("STEAM_INVENTORY_CACHE_TTL", "86400")))
+# Public CS2 item metadata (Polish names + rarity/color), cached locally.
+_CS2_META_URL = os.getenv("CS2_METADATA_URL", "https://raw.githubusercontent.com/ByMykel/CSGO-API/main/public/api/pl/inventory.json").strip()
+_CS2_META_CACHE: dict[str, Any] = {"expires": 0.0, "by_name": {}}
+_CS2_META_LOCK = asyncio.Lock()
+_CS2_META_TTL = max(3600, int(os.getenv("CS2_METADATA_CACHE_TTL", "86400")))
 
 
 def _steam_retry_after(response: Any, fallback: int) -> int:
@@ -839,79 +844,93 @@ def _normalize_steam_inventory(data: Any, steam_id: str, source: str) -> dict[st
     }
 
 
-def _normalize_wok_inventory(data: Any, steam_id: str) -> dict[str, Any]:
-    """Map WOK's normalized /v1/inventory response to the legacy PLN schema.
+def _cs2_market_base_name(value: Any) -> tuple[str, str]:
+    raw = str(value or "").strip()
+    wear_map = {"factory new":"Prosto z fabryki", "minimal wear":"Lekkie zużycie", "field-tested":"Po testach bojowych", "well-worn":"Mocne zużycie", "battle-scarred":"Po ciężkich walkach"}
+    match = re.search(r"\s*\((Factory New|Minimal Wear|Field-Tested|Well-Worn|Battle-Scarred)\)\s*$", raw, re.I)
+    wear_pl = wear_map.get(match.group(1).lower(), "") if match else ""
+    if match: raw = raw[:match.start()].strip()
+    return re.sub(r"\s+", " ", raw.lower().replace("™", "").replace("®", "")), wear_pl
 
-    WOK returns grouped rows in `items`, not raw Steam `assets` and
-    `descriptions`. Price-related fields are deliberately ignored and never
-    copied into the PLN response or cache.
-    """
-    if not isinstance(data, dict):
-        raise ValueError("WOK nie zwrócił obiektu JSON.")
 
+def _cs2_metadata_entries(payload: Any) -> dict[str, dict[str, Any]]:
+    result: dict[str, dict[str, Any]] = {}
+    def visit(node: Any) -> None:
+        if isinstance(node, dict):
+            rarity = node.get("rarity") if isinstance(node.get("rarity"), dict) else {}
+            original = node.get("name_original") or node.get("market_hash_name") or node.get("market_hashname")
+            localized = node.get("name") or node.get("localized_name")
+            color = str(rarity.get("color") or node.get("rarity_color") or "").strip().lstrip("#")
+            entry = {"display_name": str(localized or original or "").strip(), "rarity": str(rarity.get("name") or node.get("rarity_name") or "").strip(), "rarity_color": color.lower() if re.fullmatch(r"[0-9a-fA-F]{6}", color) else "", "type": str(node.get("type") or node.get("category") or "").strip()}
+            for candidate in (original, localized, node.get("market_hash_name")):
+                if candidate:
+                    key, _ = _cs2_market_base_name(candidate)
+                    if key: result[key] = entry
+            for child in node.values():
+                if isinstance(child, (dict, list)): visit(child)
+        elif isinstance(node, list):
+            for child in node: visit(child)
+    visit(payload)
+    return result
+
+
+async def _get_cs2_metadata() -> dict[str, dict[str, Any]]:
+    now = time.monotonic()
+    if _CS2_META_CACHE.get("expires", 0) > now: return _CS2_META_CACHE.get("by_name", {})
+    async with _CS2_META_LOCK:
+        if _CS2_META_CACHE.get("expires", 0) > time.monotonic(): return _CS2_META_CACHE.get("by_name", {})
+        try:
+            timeout = aiohttp.ClientTimeout(total=20, connect=8)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(_CS2_META_URL, headers={"Accept":"application/json"}) as response:
+                    if response.status != 200: raise RuntimeError(f"CS2 metadata HTTP {response.status}")
+                    payload = await response.json(content_type=None)
+            mapping = _cs2_metadata_entries(payload)
+            if not mapping: raise RuntimeError("Polska baza CS2 nie zawiera rozpoznawalnych wpisów")
+            _CS2_META_CACHE["by_name"] = mapping
+            _CS2_META_CACHE["expires"] = time.monotonic() + _CS2_META_TTL
+            logger.info("Załadowano polską bazę metadanych CS2: %s wpisów.", len(mapping))
+        except Exception as exc:
+            logger.warning("Nie udało się odświeżyć polskiej bazy metadanych CS2: %s", exc)
+            _CS2_META_CACHE["expires"] = time.monotonic() + 900
+        return _CS2_META_CACHE.get("by_name", {})
+
+
+def _translate_cs2_type(value: Any) -> str:
+    raw = str(value or "").strip()
+    mapping = {"weapon":"Broń", "rifle":"Karabin", "sniper rifle":"Karabin snajperski", "pistol":"Pistolet", "smg":"Pistolet maszynowy", "shotgun":"Strzelba", "knife":"Nóż", "gloves":"Rękawice", "sticker":"Naklejka", "graffiti":"Graffiti", "agent":"Agent", "container":"Skrzynia", "case":"Skrzynia", "music kit":"Zestaw muzyczny", "patch":"Naszywka", "collectible":"Przedmiot kolekcjonerski", "charm":"Zawieszka", "key":"Klucz"}
+    return mapping.get(raw.lower(), raw or "Przedmiot CS2")
+
+
+async def _normalize_wok_inventory(data: Any, steam_id: str) -> dict[str, Any]:
+    if not isinstance(data, dict): raise ValueError("WOK nie zwrócił obiektu JSON.")
     status = str(data.get("status") or "").lower()
     if status not in {"ok", "empty"}:
         detail = str(data.get("error") or data.get("detail") or status or "brak statusu")
         raise RuntimeError(f"WOK inventory status={status or 'unknown'}: {detail[:180]}")
-
-    rows = data.get("items")
-    if rows is None:
-        rows = []
-    if not isinstance(rows, list):
-        raise ValueError("WOK zwrócił nieprawidłową listę items.")
-
+    rows = data.get("items") or []
+    if not isinstance(rows, list): raise ValueError("WOK zwrócił nieprawidłową listę items.")
+    metadata = await _get_cs2_metadata()
     items: list[dict[str, Any]] = []
     for row in rows:
-        if not isinstance(row, dict):
-            continue
+        if not isinstance(row, dict): continue
         name = str(row.get("markethashname") or row.get("marketname") or row.get("name") or "").strip()
-        if not name:
-            continue
-
-        # The current WOK schema may expose an image field on some rows.
-        # Preserve a supplied full URL; otherwise build the Steam economy URL
-        # only when an actual icon path is present.
-        icon_value = str(
-            row.get("icon_url") or row.get("image_url") or row.get("icon") or row.get("image") or ""
-        ).strip()
-        icon_url = ""
-        if icon_value.startswith(("https://", "http://")):
-            icon_url = icon_value
-        elif icon_value:
-            icon_path = quote(icon_value.lstrip("/"), safe="/")
-            icon_url = f"https://community.cloudflare.steamstatic.com/economy/image/{icon_path}/160fx160f"
-
-        try:
-            amount = max(1, int(row.get("count", row.get("amount", 1)) or 1))
-        except (TypeError, ValueError):
-            amount = 1
-
-        # Drop all pricing/value fields from WOK rows. PLN's inventory
-        # endpoint remains compatible with the existing WordPress plugin.
-        items.append({
-            "name": name,
-            "display_name": str(row.get("marketname") or row.get("name") or name),
-            "type": str(row.get("type") or "Przedmiot CS2"),
-            "icon": icon_url,
-            "marketable": bool(row.get("marketable", False)),
-            "tradable": bool(row.get("tradable", False)),
-            "rarity": str(row.get("rarity") or ""),
-            "rarity_color": str(row.get("rarity_color") or "b0c3d9").lower(),
-            "classid": str(row.get("classid") or ""),
-            "instanceid": str(row.get("instanceid") or "0"),
-            "amount": amount,
-        })
-
-    return {
-        "items": items,
-        "count": len(items),
-        "updated": int(time.time()),
-        "steam_id": steam_id,
-        "error": "",
-        "source": "wok",
-        "wok_status": status,
-        "total_items": int(data.get("items_total") or sum(item["amount"] for item in items)),
-    }
+        if not name: continue
+        base_key, wear_pl = _cs2_market_base_name(name)
+        meta = metadata.get(base_key, {})
+        localized = str(row.get("localized_name") or row.get("display_name_pl") or meta.get("display_name") or "").strip()
+        display_name = localized + (f" ({wear_pl})" if wear_pl else "") if localized else str(row.get("marketname") or row.get("name") or name)
+        icon_value = str(row.get("icon_url") or row.get("image_url") or row.get("icon") or row.get("image") or "").strip()
+        icon_url = icon_value if icon_value.startswith(("https://", "http://")) else ""
+        if icon_value and not icon_url:
+            icon_url = f"https://community.cloudflare.steamstatic.com/economy/image/{quote(icon_value.lstrip('/'), safe='/')}/160fx160f"
+        try: amount = max(1, int(row.get("count", row.get("amount", 1)) or 1))
+        except (TypeError, ValueError): amount = 1
+        rarity = str(row.get("rarity") or meta.get("rarity") or "").strip()
+        rarity_color = str(row.get("rarity_color") or meta.get("rarity_color") or "").strip().lstrip("#")
+        if not re.fullmatch(r"[0-9a-fA-F]{6}", rarity_color): rarity_color = "b0c3d9"
+        items.append({"name":name,"display_name":display_name,"type":_translate_cs2_type(row.get("type") or meta.get("type")),"icon":icon_url,"marketable":bool(row.get("marketable",False)),"tradable":bool(row.get("tradable",False)),"rarity":rarity,"rarity_color":rarity_color.lower(),"classid":str(row.get("classid") or ""),"instanceid":str(row.get("instanceid") or "0"),"amount":amount})
+    return {"items":items,"count":len(items),"updated":int(time.time()),"steam_id":steam_id,"error":"","source":"wok","wok_status":status,"total_items":int(data.get("items_total") or sum(item["amount"] for item in items))}
 
 
 async def _wok_get_inventory(steam_id: str) -> dict[str, Any]:
@@ -929,7 +948,7 @@ async def _wok_get_inventory(steam_id: str) -> dict[str, Any]:
     headers = {
         "Accept": "application/json",
         "Authorization": f"Bearer {_WOK_API_KEY}",
-        "User-Agent": "PLN-Steam-Inventory/1.3.1",
+        "User-Agent": "PLN-Steam-Inventory/1.3.2",
     }
     async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
         async with session.get(url, params=params) as response:
@@ -942,7 +961,7 @@ async def _wok_get_inventory(steam_id: str) -> dict[str, Any]:
                 data = await response.json(content_type=None)
             except Exception as exc:
                 raise RuntimeError("WOK zwrócił nieprawidłowy JSON.") from exc
-            return _normalize_wok_inventory(data, steam_id)
+            return await _normalize_wok_inventory(data, steam_id)
 
 
 async def _steam_get_json_locked(url: str, params: dict[str, str] | None = None) -> Any:
@@ -952,7 +971,7 @@ async def _steam_get_json_locked(url: str, params: dict[str, str] | None = None)
     timeout = aiohttp.ClientTimeout(total=25, connect=10)
     headers = {
         "Accept": "application/json",
-        "User-Agent": "Mozilla/5.0 (compatible; PLN-Steam-Inventory/1.3.1)",
+        "User-Agent": "Mozilla/5.0 (compatible; PLN-Steam-Inventory/1.3.2)",
     }
     async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
         async with session.get(url, params=params) as response:

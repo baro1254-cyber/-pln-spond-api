@@ -90,3 +90,12 @@ Render environment:
 - `WOK_API_KEY` — WOK Bearer API key.
 - `WOK_BASE_URL` — optional, defaults to `https://woksteamapi.com`.
 - `STEAM_INVENTORY_CACHE_TTL` — local successful inventory cache in seconds; default 86400.
+
+
+## 1.3.2 — Polish CS2 names and rarity borders
+- Enriches WOK inventory rows from a cached Polish CS2 item catalog (ByMykel/CSGO-API).
+- Matches market names, adds localized display names, rarity labels and rarity hex colors where the catalog has a match.
+- Translates common item categories to Polish.
+- Catalog cache defaults to 24 hours; metadata failure never blocks inventory retrieval.
+- No price fields are stored or returned.
+- Optional variables: CS2_METADATA_URL and CS2_METADATA_CACHE_TTL.
