@@ -99,3 +99,9 @@ Render environment:
 - Catalog cache defaults to 24 hours; metadata failure never blocks inventory retrieval.
 - No price fields are stored or returned.
 - Optional variables: CS2_METADATA_URL and CS2_METADATA_CACHE_TTL.
+
+
+## 1.3.4 — Fix CS2 rarity catalog source
+- Corrects the default ByMykel catalog URL to the hosted English inventory catalog (`en/inventory.json`).
+- The previous `pl/inventory.json` URL is not hosted by the upstream project and returned 404, so WOK items received only the neutral fallback rarity color.
+- Rarity names and hex colors are now available for matching items; WOK remains the inventory source and the metadata catalog is cached locally.

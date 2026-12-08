@@ -753,7 +753,7 @@ _STEAM_INVENTORY_COOLDOWN_UNTIL = 0.0
 # A deliberate refresh request bypasses both local and WOK inventory caches.
 _STEAM_CACHE_INVENTORY_TTL = max(3600, int(os.getenv("STEAM_INVENTORY_CACHE_TTL", "2592000")))
 # Public CS2 item metadata (Polish names + rarity/color), cached locally.
-_CS2_META_URL = os.getenv("CS2_METADATA_URL", "https://raw.githubusercontent.com/ByMykel/CSGO-API/main/public/api/pl/inventory.json").strip()
+_CS2_META_URL = os.getenv("CS2_METADATA_URL", "https://raw.githubusercontent.com/ByMykel/CSGO-API/main/public/api/en/inventory.json").strip()
 _CS2_META_CACHE: dict[str, Any] = {"expires": 0.0, "by_name": {}}
 _CS2_META_LOCK = asyncio.Lock()
 _CS2_META_TTL = max(3600, int(os.getenv("CS2_METADATA_CACHE_TTL", "2592000")))
@@ -950,7 +950,7 @@ async def _wok_get_inventory(steam_id: str, force_refresh: bool = False) -> dict
     headers = {
         "Accept": "application/json",
         "Authorization": f"Bearer {_WOK_API_KEY}",
-        "User-Agent": "PLN-Steam-Inventory/1.3.3",
+        "User-Agent": "PLN-Steam-Inventory/1.3.4",
     }
     async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
         async with session.get(url, params=params) as response:
@@ -973,7 +973,7 @@ async def _steam_get_json_locked(url: str, params: dict[str, str] | None = None)
     timeout = aiohttp.ClientTimeout(total=25, connect=10)
     headers = {
         "Accept": "application/json",
-        "User-Agent": "Mozilla/5.0 (compatible; PLN-Steam-Inventory/1.3.3)",
+        "User-Agent": "Mozilla/5.0 (compatible; PLN-Steam-Inventory/1.3.4)",
     }
     async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
         async with session.get(url, params=params) as response:
