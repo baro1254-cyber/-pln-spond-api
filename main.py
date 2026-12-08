@@ -742,12 +742,15 @@ async def change_response(
 # ---------------------------------------------------------------------------
 # PLN Steam Inventory proxy
 # Steam traffic is sent from Render rather than the InfinityFree WordPress host.
-# Requests are serialized, cached, and globally paused after HTTP 429.
+# Requests are serialized and cached. On HTTP 429, retries use bounded backoff;
+# stale inventory remains available when a refresh is rate-limited.
 # ---------------------------------------------------------------------------
 _STEAM_CACHE: dict[str, tuple[float, Any]] = {}
 _STEAM_LOCK = asyncio.Lock()
 _STEAM_INVENTORY_COOLDOWN_UNTIL = 0.0
 _STEAM_MARKET_COOLDOWN_UNTIL = 0.0
+_STEAM_INVENTORY_429_COUNT = 0
+_STEAM_MARKET_429_COUNT = 0
 _STEAM_CACHE_INVENTORY_TTL = 1800
 _STEAM_CACHE_PRICE_TTL = 43200
 _CS2SH_CACHE_PRICE_TTL = 600
@@ -792,14 +795,27 @@ async def _steam_get_json_locked(url: str, params: dict[str, str] | None = None,
     async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
         async with session.get(url, params=params) as response:
             if response.status == 429:
-                # Krótki fallback zamiast własnego eskalowania do 60+ minut.
-                # Jeżeli Steam poda Retry-After, respektujemy dokładnie ten nagłówek.
-                cooldown = _steam_retry_after(response, 300)
+                # Honorujemy Retry-After Steam. Jeśli Steam go nie podał,
+                # stosujemy narastającą przerwę, aby nie ponawiać żądań co 5 minut.
+                global _STEAM_INVENTORY_429_COUNT, _STEAM_MARKET_429_COUNT
+                if bucket == "market":
+                    _STEAM_MARKET_429_COUNT += 1
+                    attempt = _STEAM_MARKET_429_COUNT
+                else:
+                    _STEAM_INVENTORY_429_COUNT += 1
+                    attempt = _STEAM_INVENTORY_429_COUNT
+                fallback = min(21600, 300 * (2 ** min(attempt - 1, 6)))
+                has_retry_after = bool(response.headers.get("Retry-After"))
+                cooldown = _steam_retry_after(response, fallback)
                 if bucket == "market":
                     _STEAM_MARKET_COOLDOWN_UNTIL = time.monotonic() + cooldown
                 else:
                     _STEAM_INVENTORY_COOLDOWN_UNTIL = time.monotonic() + cooldown
-                logger.warning("Steam HTTP 429 (%s); wstrzymuję ten typ zapytań na %s s.", bucket, cooldown)
+                logger.warning(
+                    "Steam HTTP 429 (%s); próba blokady nr %s, przerwa %s s (%s).",
+                    bucket, attempt, cooldown,
+                    "Retry-After Steam" if has_retry_after else "lokalny backoff",
+                )
                 raise HTTPException(
                     status_code=429,
                     detail=f"Steam ograniczył liczbę zapytań. Render wstrzymał kolejne próby na {cooldown} s.",
@@ -822,7 +838,11 @@ async def steam_inventory(
     steam_id: str,
     x_pln_token: str | None = Header(default=None),
 ):
-    """Fetch and cache a public CS2 inventory through Render."""
+    """Fetch and cache a public CS2 inventory through Render.
+
+    A cache miss gets one real upstream attempt. When Steam rate-limits a
+    refresh, a previously saved inventory remains visible as stale data.
+    """
     require_token(x_pln_token)
     if not re.fullmatch(r"7656119[0-9]{10}", steam_id):
         raise HTTPException(status_code=400, detail="Nieprawidłowy SteamID64.")
@@ -831,81 +851,96 @@ async def steam_inventory(
     cached = _STEAM_CACHE.get(cache_key)
     if cached and cached[0] > now:
         return cached[1]
+    stale_cache = cached
 
-    async with _STEAM_LOCK:
-        now = time.monotonic()
-        cached = _STEAM_CACHE.get(cache_key)
-        if cached and cached[0] > now:
-            return cached[1]
+    try:
+        async with _STEAM_LOCK:
+            now = time.monotonic()
+            cached = _STEAM_CACHE.get(cache_key)
+            if cached and cached[0] > now:
+                return cached[1]
+            if cached:
+                stale_cache = cached
 
-        base_url = f"https://steamcommunity.com/inventory/{steam_id}/730/2"
-        assets: list[dict[str, Any]] = []
-        descriptions: list[dict[str, Any]] = []
-        last_assetid = ""
-        for page in range(5):
-            params = {"l": "polish", "count": "2000"}
-            if last_assetid:
-                params["start_assetid"] = last_assetid
-            data = await _steam_get_json_locked(base_url, params)
-            if not isinstance(data, dict) or "assets" not in data:
-                raise HTTPException(status_code=502, detail="Steam nie zwrócił prawidłowych danych ekwipunku.")
-            assets.extend(data.get("assets") or [])
-            descriptions.extend(data.get("descriptions") or [])
-            if not data.get("more_items") or not data.get("last_assetid"):
-                break
-            last_assetid = str(data["last_assetid"])
+            base_url = f"https://steamcommunity.com/inventory/{steam_id}/730/2"
+            assets: list[dict[str, Any]] = []
+            descriptions: list[dict[str, Any]] = []
+            last_assetid = ""
+            for page in range(5):
+                params = {"l": "polish", "count": "2000"}
+                if last_assetid:
+                    params["start_assetid"] = last_assetid
+                data = await _steam_get_json_locked(base_url, params)
+                if not isinstance(data, dict) or "assets" not in data:
+                    raise HTTPException(status_code=502, detail="Steam nie zwrócił prawidłowych danych ekwipunku.")
+                assets.extend(data.get("assets") or [])
+                descriptions.extend(data.get("descriptions") or [])
+                if not data.get("more_items") or not data.get("last_assetid"):
+                    break
+                last_assetid = str(data["last_assetid"])
 
-        desc_map = {
-            f"{d.get('classid', '')}_{d.get('instanceid', '0')}": d
-            for d in descriptions if isinstance(d, dict)
-        }
-        items: list[dict[str, Any]] = []
-        for asset in assets:
-            if not isinstance(asset, dict):
-                continue
-            desc_key = f"{asset.get('classid', '')}_{asset.get('instanceid', '0')}"
-            desc = desc_map.get(desc_key)
-            if not desc or not desc.get("market_hash_name") or not desc.get("icon_url"):
-                continue
-            icon_path = quote(str(desc["icon_url"]).lstrip("/"), safe="/")
-            rarity_tag = next((tag for tag in (desc.get("tags") or [])
-                               if isinstance(tag, dict) and str(tag.get("category", "")).lower() == "rarity"), {})
-            rarity_name = str(rarity_tag.get("localized_name") or rarity_tag.get("name") or "")
-            rarity_color = str(rarity_tag.get("color") or "")
-            if not re.fullmatch(r"[0-9a-fA-F]{6}", rarity_color):
-                rarity_fallbacks = {
-                    "consumer grade": "b0c3d9", "industrial grade": "5e98d9",
-                    "mil-spec grade": "4b69ff", "restricted": "8847ff",
-                    "classified": "d32ce6", "covert": "eb4b4b", "contraband": "e4ae39",
-                    "konsumencka": "b0c3d9", "przemysłowa": "5e98d9",
-                    "wojskowa": "4b69ff", "spoza obiegu": "8847ff",
-                    "tajna": "d32ce6", "ukryta": "eb4b4b", "kontrabanda": "e4ae39",
-                }
-                rarity_color = rarity_fallbacks.get(rarity_name.lower(), "b0c3d9")
-            items.append({
-                "name": str(desc["market_hash_name"]),
-                "display_name": str(desc.get("name") or desc["market_hash_name"]),
-                "type": str(desc.get("type") or "Przedmiot CS2"),
-                "icon": f"https://community.cloudflare.steamstatic.com/economy/image/{icon_path}/160fx160f",
-                "marketable": bool(desc.get("marketable")),
-                "tradable": bool(desc.get("tradable")),
-                "rarity": rarity_name,
-                "rarity_color": rarity_color.lower(),
-                "classid": str(asset.get("classid", "")),
-                "instanceid": str(asset.get("instanceid", "0")),
-                "amount": max(1, int(asset.get("amount", 1) or 1)),
-            })
-        result = {
-            "items": items,
-            "count": len(items),
-            "updated": int(time.time()),
-            "steam_id": steam_id,
-            "error": "",
-        }
-        _STEAM_CACHE[cache_key] = (time.monotonic() + _STEAM_CACHE_INVENTORY_TTL, result)
-        global _STEAM_INVENTORY_COOLDOWN_UNTIL
-        _STEAM_INVENTORY_COOLDOWN_UNTIL = 0.0
-        return result
+            desc_map = {
+                f"{d.get('classid', '')}_{d.get('instanceid', '0')}": d
+                for d in descriptions if isinstance(d, dict)
+            }
+            items: list[dict[str, Any]] = []
+            for asset in assets:
+                if not isinstance(asset, dict):
+                    continue
+                desc_key = f"{asset.get('classid', '')}_{asset.get('instanceid', '0')}"
+                desc = desc_map.get(desc_key)
+                if not desc or not desc.get("market_hash_name") or not desc.get("icon_url"):
+                    continue
+                icon_path = quote(str(desc["icon_url"]).lstrip("/"), safe="/")
+                rarity_tag = next((tag for tag in (desc.get("tags") or [])
+                                   if isinstance(tag, dict) and str(tag.get("category", "")).lower() == "rarity"), {})
+                rarity_name = str(rarity_tag.get("localized_name") or rarity_tag.get("name") or "")
+                rarity_color = str(rarity_tag.get("color") or "")
+                if not re.fullmatch(r"[0-9a-fA-F]{6}", rarity_color):
+                    rarity_fallbacks = {
+                        "consumer grade": "b0c3d9", "industrial grade": "5e98d9",
+                        "mil-spec grade": "4b69ff", "restricted": "8847ff",
+                        "classified": "d32ce6", "covert": "eb4b4b", "contraband": "e4ae39",
+                        "konsumencka": "b0c3d9", "przemysłowa": "5e98d9",
+                        "wojskowa": "4b69ff", "spoza obiegu": "8847ff",
+                        "tajna": "d32ce6", "ukryta": "eb4b4b", "kontrabanda": "e4ae39",
+                    }
+                    rarity_color = rarity_fallbacks.get(rarity_name.lower(), "b0c3d9")
+                items.append({
+                    "name": str(desc["market_hash_name"]),
+                    "display_name": str(desc.get("name") or desc["market_hash_name"]),
+                    "type": str(desc.get("type") or "Przedmiot CS2"),
+                    "icon": f"https://community.cloudflare.steamstatic.com/economy/image/{icon_path}/160fx160f",
+                    "marketable": bool(desc.get("marketable")),
+                    "tradable": bool(desc.get("tradable")),
+                    "rarity": rarity_name,
+                    "rarity_color": rarity_color.lower(),
+                    "classid": str(asset.get("classid", "")),
+                    "instanceid": str(asset.get("instanceid", "0")),
+                    "amount": max(1, int(asset.get("amount", 1) or 1)),
+                })
+            result = {
+                "items": items,
+                "count": len(items),
+                "updated": int(time.time()),
+                "steam_id": steam_id,
+                "error": "",
+                "cache_stale": False,
+            }
+            _STEAM_CACHE[cache_key] = (time.monotonic() + _STEAM_CACHE_INVENTORY_TTL, result)
+            global _STEAM_INVENTORY_COOLDOWN_UNTIL, _STEAM_INVENTORY_429_COUNT
+            _STEAM_INVENTORY_COOLDOWN_UNTIL = 0.0
+            _STEAM_INVENTORY_429_COUNT = 0
+            return result
+    except HTTPException as exc:
+        if exc.status_code == 429 and stale_cache:
+            stale_result = dict(stale_cache[1])
+            stale_result["cache_stale"] = True
+            stale_result["error"] = "Steam chwilowo ogranicza zapytania; wyświetlamy ostatni zapisany ekwipunek."
+            stale_result["refresh_retry_after"] = exc.headers.get("Retry-After") if exc.headers else None
+            logger.info("Zwracam zapisany ekwipunek %s jako dane nieaktualne po HTTP 429.", steam_id)
+            return stale_result
+        raise
 
 
 def _steam_price_number(value: str) -> float | None:
@@ -1000,7 +1035,7 @@ async def steam_prices(
                 "Authorization": f"Bearer {CS2SH_API_KEY}",
                 "Accept": "application/json",
                 "Content-Type": "application/json",
-                "User-Agent": "PLN-Steam-Inventory/1.2.4",
+                "User-Agent": "PLN-Steam-Inventory/1.2.5",
             }
             request_body = {
                 "items": fallback_names,
@@ -1047,8 +1082,9 @@ async def steam_prices(
             logger.warning("Nie udało się pobrać cen awaryjnych z cs2.sh: %s", type(exc).__name__)
 
     if missing and not rate_limited:
-        global _STEAM_MARKET_COOLDOWN_UNTIL
+        global _STEAM_MARKET_COOLDOWN_UNTIL, _STEAM_MARKET_429_COUNT
         _STEAM_MARKET_COOLDOWN_UNTIL = 0.0
+        _STEAM_MARKET_429_COUNT = 0
     return {
         "prices": prices,
         "price_labels": price_labels,

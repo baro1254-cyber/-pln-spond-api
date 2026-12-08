@@ -67,3 +67,9 @@ Endpoint ekwipunku CS2 pobiera opisy ze Steam z parametrem `l=polish`. W odpowie
 ### Awaryjne źródło cen CS2
 
 Jeśli Steam nie zwróci ceny (np. brak notowania lub HTTP 429), API może pobrać cenę z cs2.sh. W Render → Environment dodaj `CS2SH_API_KEY` z kluczem uzyskanym w cs2.sh. Usługa odpytuje maksymalnie pięć brakujących przedmiotów na synchronizację, wybiera najniższą dostępną cenę sprzedaży spośród Skinport, CSFloat, Youpin, BUFF i C5Game, zapisuje źródło oraz cache na 10 minut. Ceny Steam nadal mają pierwszeństwo i cache 12 godzin. Bez `CS2SH_API_KEY` dotychczasowe działanie Steam pozostaje bez zmian.
+
+
+## Zmiany 1.2.5
+- Po HTTP 429 stosowany jest narastający backoff (5 min, 10 min, 20 min itd., maksymalnie 6 godzin), chyba że Steam poda własny `Retry-After`.
+- Przy odświeżaniu ekwipunku, jeśli istnieje wcześniejszy zapis, API zwraca go jako dane nieaktualne zamiast ukrywać ekwipunek z powodu HTTP 429.
+- Pusty cache nadal powoduje rzeczywistą próbę pobrania ze Steam; jeśli Steam odrzuci żądanie, API nie omija ograniczenia dostawcy.
