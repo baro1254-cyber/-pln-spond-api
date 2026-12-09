@@ -308,6 +308,11 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# PLN Training is an isolated module. It uses its own PostgreSQL tables and
+# token, without modifying Spond or Steam handlers.
+from training import router as training_router
+app.include_router(training_router)
+
 
 @app.get("/")
 async def root():

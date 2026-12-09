@@ -113,3 +113,22 @@ Render environment:
 - Optional `CS2_METADATA_PL_URL` can point to a Polish catalogue generated from a ByMykel fork (`LANGUAGES=pl`); localized names override English names while rarity and HEX colors remain sourced from game data.
 - The upstream hosted ByMykel API currently publishes only `en` and `zh-CN`; Polish output must be generated in a fork.
 - Catalogue cache remains 30 days; inventory source remains WOK primary with Steam fallback; market price fetching remains disabled.
+
+
+## PLN Training (CS2 Academy integration)
+
+The isolated `/training/*` module stores PLN Academy snapshots and CS2 training sessions in PostgreSQL.
+It does not modify the existing Spond or Steam endpoints.
+
+Required Render environment:
+- `PLN_TRAINING_TOKEN`: same secret shown in WordPress > Settings > PLN Training Bridge.
+- `DATABASE_URL`: connect the Render PostgreSQL database to this web service (use its internal connection URL).
+
+Routes (all require `X-PLN-Training-Key`):
+- `GET /training/health`
+- `POST /training/sync` (WordPress Bridge only)
+- `POST /training/auth`
+- `GET /training/assignments/{steam_id64}`
+- `POST /training/session`
+
+After deploying, set both environment variables, redeploy, then save the Render URL in WordPress and click "Synchronizuj teraz z Render".
