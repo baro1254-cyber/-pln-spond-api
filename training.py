@@ -72,7 +72,7 @@ def _ensure_schema(conn):
 def _load_snapshot(conn) -> dict[str, Any]:
     row = conn.execute("SELECT payload FROM pln_training_snapshot WHERE id = 1").fetchone()
     if not row:
-        return {"teams": [], "members": [], "exercises": [], "plans": [], "items": []}
+        return {"teams": [], "members": [], "exercises": [], "plans": [], "items": [], "submissions": []}
     return row["payload"]
 
 
@@ -95,10 +95,10 @@ def training_sync(payload: dict = Body(...), x_pln_training_key: str | None = He
     _require_training_token(x_pln_training_key)
     if not isinstance(payload, dict) or payload.get("schema") != "pln-academy-1.4":
         raise HTTPException(status_code=400, detail="Nieobsługiwany format synchronizacji PLN Academy.")
-    for key in ("teams", "members", "exercises", "plans", "items"):
+    for key in ("teams", "members", "exercises", "plans", "items", "submissions"):
         if not isinstance(payload.get(key, []), list):
             raise HTTPException(status_code=400, detail=f"Pole {key} musi być listą.")
-    if len(payload.get("members", [])) > 20000 or len(payload.get("items", [])) > 20000:
+    if len(payload.get("members", [])) > 20000 or len(payload.get("items", [])) > 20000 or len(payload.get("submissions", [])) > 50000:
         raise HTTPException(status_code=413, detail="Snapshot przekracza dozwolony rozmiar.")
     # Validate SteamIDs before accepting the snapshot.
     for member in payload.get("members", []):
@@ -116,7 +116,7 @@ def training_sync(payload: dict = Body(...), x_pln_training_key: str | None = He
     return {
         "ok": True,
         "synced": True,
-        "counts": {key: len(payload.get(key, [])) for key in ("teams", "members", "exercises", "plans", "items")},
+        "counts": {key: len(payload.get(key, [])) for key in ("teams", "members", "exercises", "plans", "items", "submissions")},
     }
 
 
@@ -223,6 +223,101 @@ def training_assignments(steam_id64: str, x_pln_training_key: str | None = Heade
         if plan_id in plans and (assigned_user == 0 or assigned_user == user_id):
             assigned.append({**item, "plan": plans[plan_id], "exercise": exercises.get(int(item.get("exercise_id") or 0))})
     return {"ok": True, "assignments": assigned}
+
+
+@router.get("/profile/{steam_id64}")
+def training_profile(steam_id64: str, x_pln_training_key: str | None = Header(default=None)):
+    """Compact player-specific Academy dashboard data for the CS2 in-game menu."""
+    _require_training_token(x_pln_training_key)
+    steam = re.sub(r"\D", "", steam_id64)
+    if not re.fullmatch(r"7656119[0-9]{10}", steam):
+        raise HTTPException(status_code=400, detail="Nieprawidłowy SteamID64.")
+    with _connect() as conn:
+        _ensure_schema(conn)
+        snapshot = _load_snapshot(conn)
+
+    member = next((m for m in snapshot.get("members", []) if str(m.get("steam_id64")) == steam and m.get("active", True)), None)
+    if not member:
+        raise HTTPException(status_code=403, detail="Brak aktywnego dostępu PLN Academy.")
+
+    user_id = int(member.get("user_id") or 0)
+    team_ids = {int(t.get("team_id") or 0) for t in (member.get("teams") or [])}
+    plans = {int(p.get("id") or 0): p for p in snapshot.get("plans", []) if int(p.get("team_id") or 0) in team_ids}
+    exercises = {int(e.get("id") or 0): e for e in snapshot.get("exercises", [])}
+    items_by_id = {int(i.get("id") or 0): i for i in snapshot.get("items", [])}
+
+    # Keep the same points rule as PLN Academy's member panel: sum points for
+    # every approved submission belonging to this user and one of their teams.
+    approved_submissions = [
+        sub for sub in snapshot.get("submissions", [])
+        if int(sub.get("user_id") or 0) == user_id
+        and str(sub.get("status") or "") == "approved"
+        and int(items_by_id.get(int(sub.get("item_id") or 0), {}).get("plan_id") or 0) in plans
+    ]
+    points_total = sum(
+        int(items_by_id.get(int(sub.get("item_id") or 0), {}).get("points") or 0)
+        for sub in approved_submissions
+    )
+
+    latest_by_item = {}
+    for sub in snapshot.get("submissions", []):
+        if int(sub.get("user_id") or 0) != user_id:
+            continue
+        item_id = int(sub.get("item_id") or 0)
+        if item_id not in items_by_id:
+            continue
+        plan_id = int(items_by_id[item_id].get("plan_id") or 0)
+        if plan_id not in plans:
+            continue
+        previous = latest_by_item.get(item_id)
+        if previous is None or int(sub.get("id") or 0) > int(previous.get("id") or 0):
+            latest_by_item[item_id] = sub
+
+    completed, awaiting, todo = [], [], []
+    for item in snapshot.get("items", []):
+        item_id = int(item.get("id") or 0)
+        plan_id = int(item.get("plan_id") or 0)
+        assigned_user = int(item.get("assigned_user_id") or 0)
+        if plan_id not in plans or (assigned_user not in (0, user_id)):
+            continue
+        plan = plans[plan_id]
+        latest = latest_by_item.get(item_id)
+        status = str(latest.get("status") or "todo") if latest else "todo"
+        exercise = exercises.get(int(item.get("exercise_id") or 0))
+        due_at = item.get("due_at") or plan.get("ends_at")
+        task = {
+            "id": item_id,
+            "title": str(item.get("title") or (exercise or {}).get("title") or "Zadanie Academy"),
+            "plan_title": str(plan.get("title") or "Plan Academy"),
+            "points": int(item.get("points") or 0),
+            "due_at": due_at,
+            "status": status,
+        }
+        if status == "approved":
+            completed.append(task)
+        elif status == "submitted":
+            awaiting.append(task)
+        else:
+            todo.append(task)
+
+    def _deadline_sort(task):
+        value = task.get("due_at")
+        return (value is None or value == "", str(value or "9999"))
+
+    todo.sort(key=_deadline_sort)
+    awaiting.sort(key=_deadline_sort)
+    completed.sort(key=lambda task: str(task.get("title") or "").casefold())
+    return {
+        "ok": True,
+        "nickname": str(member.get("nickname") or "Zawodniku"),
+        "points_total": points_total,
+        "completed_count": len(approved_submissions),
+        "awaiting_count": len(awaiting),
+        "todo_count": len(todo),
+        "completed": completed,
+        "awaiting": awaiting,
+        "todo": todo,
+    }
 
 
 @router.post("/session")
