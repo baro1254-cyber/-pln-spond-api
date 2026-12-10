@@ -63,8 +63,16 @@ def _send_academy_submission(payload: dict[str, Any]) -> dict[str, Any]:
             try:
                 body = json.loads(raw_body)
             except Exception:
-                logger.error("Academy callback zwrócił niepoprawny JSON (HTTP %s).", response.status)
-                return {"sent": False, "http_status": response.status, "reason": "invalid_json"}
+                # Log only a short, sanitized response preview; never log request headers or secrets.
+                content_type = response.headers.get("Content-Type", "unknown")
+                preview = re.sub(r"\s+", " ", raw_body[:500]).strip()
+                preview = re.sub(r"(?i)(x-pln-training-key|authorization|password|token)(\s*[:=]\s*)[^\s<>&]+", r"\1\2[REDACTED]", preview)
+                preview = re.sub(r"[A-Za-z0-9_-]{48,}", "[LONG_VALUE]", preview)
+                logger.error(
+                    "Academy callback niepoprawny JSON: HTTP %s, content_type=%s, response_preview=%s",
+                    response.status, content_type, preview[:300]
+                )
+                return {"sent": False, "http_status": response.status, "reason": "invalid_json", "content_type": content_type}
             sent = 200 <= response.status < 300 and bool(body.get("ok"))
             if sent:
                 logger.info(
