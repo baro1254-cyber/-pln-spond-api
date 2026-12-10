@@ -4,9 +4,6 @@ Independent PostgreSQL-backed routes; does not alter Spond or Steam logic.
 """
 import json
 import os
-import logging
-import urllib.error
-import urllib.request
 import re
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -16,11 +13,9 @@ import psycopg
 from psycopg.rows import dict_row
 from fastapi import APIRouter, Header, HTTPException, Body
 
-logger = logging.getLogger("pln_training")
 router = APIRouter(prefix="/training", tags=["PLN Training"])
 TRAINING_TOKEN = os.getenv("PLN_TRAINING_TOKEN", "")
 DATABASE_URL = os.getenv("DATABASE_URL", "")
-ACADEMY_CALLBACK_URL = os.getenv("PLN_ACADEMY_CALLBACK_URL", "").strip()
 
 
 def _require_training_token(provided: str | None) -> None:
@@ -40,69 +35,6 @@ def _connect():
         raise HTTPException(status_code=503, detail="Nie można połączyć się z bazą PLN Training PostgreSQL.") from exc
 
 
-
-def _send_academy_submission(payload: dict[str, Any]) -> dict[str, Any]:
-    """Forward a persisted CS2 session to the WordPress Academy Bridge."""
-    if not ACADEMY_CALLBACK_URL:
-        logger.error("Academy callback pominięty: PLN_ACADEMY_CALLBACK_URL nie jest skonfigurowany.")
-        return {"sent": False, "reason": "callback_not_configured"}
-
-    request = urllib.request.Request(
-        ACADEMY_CALLBACK_URL,
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={"Content-Type": "application/json", "X-PLN-Training-Key": TRAINING_TOKEN},
-        method="POST",
-    )
-    logger.info(
-        "Academy callback start: exercise_key=%s duration_seconds=%s",
-        payload.get("exercise_key"), payload.get("duration_seconds")
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=12) as response:
-            raw_body = response.read().decode("utf-8") or "{}"
-            try:
-                body = json.loads(raw_body)
-            except Exception:
-                # Log only a short, sanitized response preview; never log request headers or secrets.
-                content_type = response.headers.get("Content-Type", "unknown")
-                preview = re.sub(r"\s+", " ", raw_body[:500]).strip()
-                preview = re.sub(r"(?i)(x-pln-training-key|authorization|password|token)(\s*[:=]\s*)[^\s<>&]+", r"\1\2[REDACTED]", preview)
-                preview = re.sub(r"[A-Za-z0-9_-]{48,}", "[LONG_VALUE]", preview)
-                logger.error(
-                    "Academy callback niepoprawny JSON: HTTP %s, content_type=%s, response_preview=%s",
-                    response.status, content_type, preview[:300]
-                )
-                return {"sent": False, "http_status": response.status, "reason": "invalid_json", "content_type": content_type}
-            sent = 200 <= response.status < 300 and bool(body.get("ok"))
-            if sent:
-                logger.info(
-                    "Academy callback OK: HTTP %s, submission_id=%s, status=%s",
-                    response.status, body.get("submission_id"), body.get("status")
-                )
-            else:
-                logger.error(
-                    "Academy callback odrzucony: HTTP %s, code=%s, message=%s",
-                    response.status, body.get("code"), body.get("message")
-                )
-            return {"sent": sent, "http_status": response.status, "academy": body}
-    except urllib.error.HTTPError as exc:
-        try:
-            raw_detail = exc.read().decode("utf-8") or "{}"
-            detail = json.loads(raw_detail)
-        except Exception:
-            detail = {}
-        logger.error(
-            "Academy callback HTTP error: HTTP %s, code=%s, message=%s",
-            exc.code, detail.get("code"), detail.get("message")
-        )
-        return {
-            "sent": False,
-            "http_status": exc.code,
-            "detail": detail.get("message") or detail.get("code") or "callback_error"
-        }
-    except Exception as exc:
-        logger.exception("Academy callback exception: %s", type(exc).__name__)
-        return {"sent": False, "reason": type(exc).__name__}
 
 def _ensure_schema(conn):
     conn.execute("""
@@ -128,6 +60,10 @@ def _ensure_schema(conn):
             created_at timestamptz NOT NULL DEFAULT now()
         )
     """)
+    # Delivery state for WordPress-initiated polling. Safe for existing databases.
+    conn.execute("ALTER TABLE pln_training_sessions ADD COLUMN IF NOT EXISTS academy_synced_at timestamptz")
+    conn.execute("ALTER TABLE pln_training_sessions ADD COLUMN IF NOT EXISTS academy_attempts integer NOT NULL DEFAULT 0")
+    conn.execute("ALTER TABLE pln_training_sessions ADD COLUMN IF NOT EXISTS academy_last_error text")
     conn.execute("CREATE INDEX IF NOT EXISTS pln_training_sessions_steam_idx ON pln_training_sessions (steam_id64)")
     conn.execute("CREATE INDEX IF NOT EXISTS pln_training_sessions_team_idx ON pln_training_sessions (team_id)")
     conn.commit()
@@ -182,6 +118,64 @@ def training_sync(payload: dict = Body(...), x_pln_training_key: str | None = He
         "synced": True,
         "counts": {key: len(payload.get(key, [])) for key in ("teams", "members", "exercises", "plans", "items")},
     }
+
+
+@router.get("/academy/pending-sessions")
+def academy_pending_sessions(
+    limit: int = 50,
+    x_pln_training_key: str | None = Header(default=None),
+):
+    """WordPress polls Render for completed CS2 sessions; no inbound WP callback required."""
+    _require_training_token(x_pln_training_key)
+    safe_limit = max(1, min(100, int(limit or 50)))
+    with _connect() as conn:
+        _ensure_schema(conn)
+        rows = conn.execute("""
+            SELECT session_uuid, steam_id64, exercise_key, duration_seconds, team_id,
+                   metrics, created_at, academy_attempts
+            FROM pln_training_sessions
+            WHERE academy_synced_at IS NULL AND academy_attempts < 10
+            ORDER BY id ASC
+            LIMIT %s
+        """, (safe_limit,)).fetchall()
+    sessions = []
+    for row in rows:
+        item = dict(row)
+        if hasattr(item.get("created_at"), "isoformat"):
+            item["created_at"] = item["created_at"].isoformat()
+        sessions.append(item)
+    return {"ok": True, "sessions": sessions, "count": len(sessions)}
+
+
+@router.post("/academy/ack")
+def academy_acknowledge(payload: dict = Body(...), x_pln_training_key: str | None = Header(default=None)):
+    """WordPress acknowledges processing; failed items are retried up to ten times."""
+    _require_training_token(x_pln_training_key)
+    session_uuid = str(payload.get("session_uuid", "")).strip()
+    success = bool(payload.get("success"))
+    message = str(payload.get("message", ""))[:500]
+    if not re.fullmatch(r"[a-fA-F0-9-]{16,64}", session_uuid):
+        raise HTTPException(status_code=400, detail="Nieprawidłowy session_uuid.")
+    with _connect() as conn:
+        _ensure_schema(conn)
+        if success:
+            result = conn.execute("""
+                UPDATE pln_training_sessions
+                SET academy_synced_at = now(), academy_attempts = academy_attempts + 1,
+                    academy_last_error = NULL
+                WHERE session_uuid = %s
+                RETURNING session_uuid
+            """, (session_uuid,)).fetchone()
+        else:
+            result = conn.execute("""
+                UPDATE pln_training_sessions
+                SET academy_attempts = academy_attempts + 1, academy_last_error = %s
+                WHERE session_uuid = %s
+                RETURNING session_uuid
+            """, (message or "WordPress nie utworzył zgłoszenia.", session_uuid)).fetchone()
+    if not result:
+        raise HTTPException(status_code=404, detail="Nie znaleziono sesji.")
+    return {"ok": True, "acknowledged": success}
 
 
 @router.post("/auth")
@@ -284,18 +278,11 @@ def training_session(payload: dict = Body(...), x_pln_training_key: str | None =
             team_id, exercise, started, now, duration, json.dumps(safe_metrics, ensure_ascii=False)
         )).fetchone()
         conn.commit()
-    callback = _send_academy_submission({
-        "session_uuid": session_uuid,
-        "steam_id64": steam,
-        "exercise_key": exercise,
-        "duration_seconds": duration,
-        "team_id": team_id,
-        "metrics": safe_metrics,
-    })
+    # Academy delivery is pull-based: WordPress polls this persisted queue.
+    # This avoids InfinityFree's inbound anti-bot challenge on REST callbacks.
     if not result:
-        # Retry the idempotent WordPress callback when CS2/API resends a session.
-        return {"accepted": True, "duplicate": True, "academy_submission": callback}
+        return {"accepted": True, "duplicate": True, "academy_submission": {"queued": True}}
     return {
         "accepted": True, "duplicate": False, "session_id": int(result["id"]),
-        "team_id": team_id, "academy_submission": callback,
+        "team_id": team_id, "academy_submission": {"queued": True},
     }
