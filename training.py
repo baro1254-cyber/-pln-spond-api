@@ -4,6 +4,7 @@ Independent PostgreSQL-backed routes; does not alter Spond or Steam logic.
 """
 import json
 import os
+import logging
 import urllib.error
 import urllib.request
 import re
@@ -15,6 +16,7 @@ import psycopg
 from psycopg.rows import dict_row
 from fastapi import APIRouter, Header, HTTPException, Body
 
+logger = logging.getLogger("pln_training")
 router = APIRouter(prefix="/training", tags=["PLN Training"])
 TRAINING_TOKEN = os.getenv("PLN_TRAINING_TOKEN", "")
 DATABASE_URL = os.getenv("DATABASE_URL", "")
@@ -42,26 +44,56 @@ def _connect():
 def _send_academy_submission(payload: dict[str, Any]) -> dict[str, Any]:
     """Forward a persisted CS2 session to the WordPress Academy Bridge."""
     if not ACADEMY_CALLBACK_URL:
+        logger.error("Academy callback pominięty: PLN_ACADEMY_CALLBACK_URL nie jest skonfigurowany.")
         return {"sent": False, "reason": "callback_not_configured"}
+
     request = urllib.request.Request(
         ACADEMY_CALLBACK_URL,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         headers={"Content-Type": "application/json", "X-PLN-Training-Key": TRAINING_TOKEN},
         method="POST",
     )
+    logger.info(
+        "Academy callback start: exercise_key=%s duration_seconds=%s",
+        payload.get("exercise_key"), payload.get("duration_seconds")
+    )
     try:
         with urllib.request.urlopen(request, timeout=12) as response:
-            body = json.loads(response.read().decode("utf-8") or "{}")
-            if response.status < 200 or response.status >= 300:
-                return {"sent": False, "http_status": response.status}
-            return {"sent": bool(body.get("ok")), "academy": body}
+            raw_body = response.read().decode("utf-8") or "{}"
+            try:
+                body = json.loads(raw_body)
+            except Exception:
+                logger.error("Academy callback zwrócił niepoprawny JSON (HTTP %s).", response.status)
+                return {"sent": False, "http_status": response.status, "reason": "invalid_json"}
+            sent = 200 <= response.status < 300 and bool(body.get("ok"))
+            if sent:
+                logger.info(
+                    "Academy callback OK: HTTP %s, submission_id=%s, status=%s",
+                    response.status, body.get("submission_id"), body.get("status")
+                )
+            else:
+                logger.error(
+                    "Academy callback odrzucony: HTTP %s, code=%s, message=%s",
+                    response.status, body.get("code"), body.get("message")
+                )
+            return {"sent": sent, "http_status": response.status, "academy": body}
     except urllib.error.HTTPError as exc:
         try:
-            detail = json.loads(exc.read().decode("utf-8") or "{}")
+            raw_detail = exc.read().decode("utf-8") or "{}"
+            detail = json.loads(raw_detail)
         except Exception:
             detail = {}
-        return {"sent": False, "http_status": exc.code, "detail": detail.get("message") or detail.get("code") or "callback_error"}
+        logger.error(
+            "Academy callback HTTP error: HTTP %s, code=%s, message=%s",
+            exc.code, detail.get("code"), detail.get("message")
+        )
+        return {
+            "sent": False,
+            "http_status": exc.code,
+            "detail": detail.get("message") or detail.get("code") or "callback_error"
+        }
     except Exception as exc:
+        logger.exception("Academy callback exception: %s", type(exc).__name__)
         return {"sent": False, "reason": type(exc).__name__}
 
 def _ensure_schema(conn):
