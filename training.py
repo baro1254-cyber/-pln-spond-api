@@ -200,6 +200,26 @@ def training_auth(payload: dict = Body(...), x_pln_training_key: str | None = He
     }
 
 
+@router.get("/teams")
+def training_teams(x_pln_training_key: str | None = Header(default=None)):
+    """Team visual assets used to build the PLN Panorama Workshop addon."""
+    _require_training_token(x_pln_training_key)
+    with _connect() as conn:
+        _ensure_schema(conn)
+        snapshot = _load_snapshot(conn)
+    teams = []
+    for team in snapshot.get("teams", []):
+        teams.append({
+            "team_id": int(team.get("team_id") or 0),
+            "team_key": str(team.get("team_key") or ""),
+            "name": str(team.get("name") or ""),
+            "accent_color": str(team.get("accent_color") or "#c6a86a"),
+            "avatar_url": str(team.get("avatar_url") or ""),
+            "background_url": str(team.get("background_url") or ""),
+        })
+    return {"ok": True, "teams": teams, "count": len(teams)}
+
+
 @router.get("/assignments/{steam_id64}")
 def training_assignments(steam_id64: str, x_pln_training_key: str | None = Header(default=None)):
     _require_training_token(x_pln_training_key)
@@ -242,6 +262,20 @@ def training_profile(steam_id64: str, x_pln_training_key: str | None = Header(de
 
     user_id = int(member.get("user_id") or 0)
     team_ids = {int(t.get("team_id") or 0) for t in (member.get("teams") or [])}
+    team_by_id = {int(t.get("team_id") or 0): t for t in snapshot.get("teams", [])}
+    primary_team_id = int(member.get("primary_team_id") or 0)
+    primary_team = team_by_id.get(primary_team_id) if primary_team_id else None
+    if primary_team and primary_team_id not in team_ids:
+        primary_team = None
+    if primary_team:
+        primary_team = {
+            "team_id": primary_team_id,
+            "team_key": str(primary_team.get("team_key") or ""),
+            "name": str(primary_team.get("name") or ""),
+            "accent_color": str(primary_team.get("accent_color") or "#c6a86a"),
+            "avatar_url": str(primary_team.get("avatar_url") or ""),
+            "background_url": str(primary_team.get("background_url") or ""),
+        }
     plans = {int(p.get("id") or 0): p for p in snapshot.get("plans", []) if int(p.get("team_id") or 0) in team_ids}
     exercises = {int(e.get("id") or 0): e for e in snapshot.get("exercises", [])}
     items_by_id = {int(i.get("id") or 0): i for i in snapshot.get("items", [])}
@@ -310,6 +344,7 @@ def training_profile(steam_id64: str, x_pln_training_key: str | None = Header(de
     return {
         "ok": True,
         "nickname": str(member.get("nickname") or "Zawodniku"),
+        "primary_team": primary_team,
         "points_total": points_total,
         "completed_count": len(approved_submissions),
         "awaiting_count": len(awaiting),
