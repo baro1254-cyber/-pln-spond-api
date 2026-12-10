@@ -132,3 +132,11 @@ Routes (all require `X-PLN-Training-Key`):
 - `POST /training/session`
 
 After deploying, set both environment variables, redeploy, then save the Render URL in WordPress and click "Synchronizuj teraz z Render".
+
+
+## Automatyczne zgłoszenia treningów w PLN Academy
+
+Aby zakończona sesja CS2 tworzyła zgłoszenie w PLN Academy, ustaw w Render zmienną `PLN_ACADEMY_CALLBACK_URL` na adres WordPress:
+`https://TWOJA-DOMENA/wp-json/pln-training/v1/submit-session`
+
+Bridge WordPress musi mieć ten sam prywatny klucz co `PLN_TRAINING_TOKEN` w Render. Klucz jest przesyłany wyłącznie nagłówkiem `X-PLN-Training-Key`. Dla `approval_mode=self` zadanie zostanie oznaczone jako `approved`; dla `approval` powstanie zgłoszenie `submitted` do akceptacji trenera. Id sesji jest deduplikowane po UUID. Brak konfiguracji callbacku nie blokuje zapisu sesji w PostgreSQL.

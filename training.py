@@ -4,6 +4,8 @@ Independent PostgreSQL-backed routes; does not alter Spond or Steam logic.
 """
 import json
 import os
+import urllib.error
+import urllib.request
 import re
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -16,6 +18,7 @@ from fastapi import APIRouter, Header, HTTPException, Body
 router = APIRouter(prefix="/training", tags=["PLN Training"])
 TRAINING_TOKEN = os.getenv("PLN_TRAINING_TOKEN", "")
 DATABASE_URL = os.getenv("DATABASE_URL", "")
+ACADEMY_CALLBACK_URL = os.getenv("PLN_ACADEMY_CALLBACK_URL", "").strip()
 
 
 def _require_training_token(provided: str | None) -> None:
@@ -34,6 +37,32 @@ def _connect():
     except Exception as exc:
         raise HTTPException(status_code=503, detail="Nie można połączyć się z bazą PLN Training PostgreSQL.") from exc
 
+
+
+def _send_academy_submission(payload: dict[str, Any]) -> dict[str, Any]:
+    """Forward a persisted CS2 session to the WordPress Academy Bridge."""
+    if not ACADEMY_CALLBACK_URL:
+        return {"sent": False, "reason": "callback_not_configured"}
+    request = urllib.request.Request(
+        ACADEMY_CALLBACK_URL,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json", "X-PLN-Training-Key": TRAINING_TOKEN},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=12) as response:
+            body = json.loads(response.read().decode("utf-8") or "{}")
+            if response.status < 200 or response.status >= 300:
+                return {"sent": False, "http_status": response.status}
+            return {"sent": bool(body.get("ok")), "academy": body}
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = json.loads(exc.read().decode("utf-8") or "{}")
+        except Exception:
+            detail = {}
+        return {"sent": False, "http_status": exc.code, "detail": detail.get("message") or detail.get("code") or "callback_error"}
+    except Exception as exc:
+        return {"sent": False, "reason": type(exc).__name__}
 
 def _ensure_schema(conn):
     conn.execute("""
@@ -215,6 +244,18 @@ def training_session(payload: dict = Body(...), x_pln_training_key: str | None =
             team_id, exercise, started, now, duration, json.dumps(safe_metrics, ensure_ascii=False)
         )).fetchone()
         conn.commit()
+    callback = _send_academy_submission({
+        "session_uuid": session_uuid,
+        "steam_id64": steam,
+        "exercise_key": exercise,
+        "duration_seconds": duration,
+        "team_id": team_id,
+        "metrics": safe_metrics,
+    })
     if not result:
-        return {"accepted": True, "duplicate": True}
-    return {"accepted": True, "duplicate": False, "session_id": int(result["id"]), "team_id": team_id}
+        # Retry the idempotent WordPress callback when CS2/API resends a session.
+        return {"accepted": True, "duplicate": True, "academy_submission": callback}
+    return {
+        "accepted": True, "duplicate": False, "session_id": int(result["id"]),
+        "team_id": team_id, "academy_submission": callback,
+    }
