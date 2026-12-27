@@ -3,10 +3,17 @@ services:
     name: pln-spond-api
     runtime: python
     plan: free
-    buildCommand: pip install -r requirements.txt && python -m playwright install chromium
+    buildCommand: >-
+      pip install -r requirements.txt &&
+      mkdir -p /opt/render/.cache/ms-playwright &&
+      PLAYWRIGHT_BROWSERS_PATH=/opt/render/.cache/ms-playwright python -m playwright install chromium &&
+      PLAYWRIGHT_BROWSERS_PATH=/opt/render/.cache/ms-playwright python -c "from playwright.sync_api import sync_playwright; import os; p=sync_playwright().start(); path=p.chromium.executable_path; print('Chromium executable:', path); assert os.path.isfile(path), 'Chromium executable was not installed'; p.stop()"
     startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
     autoDeploy: true
+    envVars:
+      - key: PLAYWRIGHT_BROWSERS_PATH
+        value: /opt/render/.cache/ms-playwright
 
-# Add a PostgreSQL database from the Render Dashboard and connect it to this
-# web service. Render will provide DATABASE_URL. Do not hardcode credentials here.
+# Keep the existing Render service and database settings in the Dashboard.
+# Chromium is installed into the same explicit directory at build and runtime.

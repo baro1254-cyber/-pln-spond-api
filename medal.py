@@ -15,6 +15,9 @@ import time
 from typing import Any
 from urllib.parse import urlparse
 
+# Keep Playwright's browser cache identical between Render build and runtime.
+os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "/opt/render/.cache/ms-playwright")
+
 from fastapi import APIRouter, Header, HTTPException, Query
 
 try:
