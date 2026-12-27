@@ -206,10 +206,54 @@ async def _scrape_profile(username: str) -> list[dict[str, str]]:
                     except PlaywrightTimeoutError:
                         pass
 
-                    # Give the profile's client application time to request its feed.
-                    await page.wait_for_timeout(7000)
+                    # Medal's profile home page is not the clip listing. The public
+                    # clips are loaded from the dedicated Videos tab, so activate it
+                    # before scrolling and collecting API/DOM data.
+                    await page.wait_for_timeout(4500)
+                    videos_tab_clicked = False
+                    try:
+                        videos_tab_clicked = await page.evaluate(r"""() => {
+                          const visible = (el) => {
+                            const r = el.getBoundingClientRect();
+                            const s = getComputedStyle(el);
+                            return r.width > 0 && r.height > 0 &&
+                              s.visibility !== 'hidden' && s.display !== 'none';
+                          };
+                          const candidates = Array.from(document.querySelectorAll(
+                            'a[href], button, [role="tab"], [role="button"], [role="link"]'
+                          ));
+                          const target = candidates.find((el) => {
+                            if (!visible(el)) return false;
+                            const label = (el.innerText || el.textContent ||
+                              el.getAttribute('aria-label') || el.getAttribute('title') || '')
+                              .replace(/\s+/g, ' ').trim();
+                            const href = el.getAttribute('href') || '';
+                            return /^videos(?:\s*\(.*\))?$/i.test(label) ||
+                              /\/(?:videos|clips)(?:[/?#]|$)/i.test(href);
+                          });
+                          if (!target) return false;
+                          target.click();
+                          return true;
+                        }""")
+                        if videos_tab_clicked:
+                            logger.info("Medal Videos tab activated for %s.", username)
+                            try:
+                                await page.wait_for_load_state("networkidle", timeout=12000)
+                            except PlaywrightTimeoutError:
+                                pass
+                            await page.wait_for_timeout(7000)
+                        else:
+                            logger.warning(
+                                "Medal Videos tab not found for %s; continuing with current profile view.",
+                                username,
+                            )
+                    except Exception as tab_exc:
+                        logger.warning(
+                            "Could not activate Medal Videos tab for %s: %s",
+                            username, str(tab_exc)[:300],
+                        )
 
-                    # Scroll in viewport-sized increments to trigger lazy-loaded feed pages.
+                    # Scroll in viewport-sized increments to trigger lazy-loaded clip cards.
                     for _ in range(7):
                         await page.evaluate("window.scrollBy(0, Math.max(window.innerHeight * 0.85, 600))")
                         await page.wait_for_timeout(1100)
@@ -273,9 +317,9 @@ async def _scrape_profile(username: str) -> list[dict[str, str]]:
                                 break
 
                     logger.info(
-                        "Medal extraction for %s: clips=%d api_json=%d responses=%d api_candidates=%d page_title=%r",
-                        username, len(found), captured_json, captured_responses,
-                        len(api_candidates), await page.title(),
+                        "Medal extraction for %s: videos_tab=%s clips=%d api_json=%d responses=%d api_candidates=%d page_url=%s page_title=%r",
+                        username, videos_tab_clicked, len(found), captured_json, captured_responses,
+                        len(api_candidates), page.url, await page.title(),
                     )
                 finally:
                     await browser.close()
