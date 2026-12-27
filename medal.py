@@ -66,6 +66,53 @@ def _clean_clip(raw: Any) -> dict[str, str] | None:
         return None
 
 
+def _urls_from_payload(value: Any) -> list[dict[str, str]]:
+    """Find Medal clip URLs in arbitrary nested API/HTML JSON payloads."""
+    results: list[dict[str, str]] = []
+
+    def walk(node: Any, inherited_title: str = "", inherited_thumbnail: str = "") -> None:
+        if isinstance(node, dict):
+            title = inherited_title
+            thumbnail = inherited_thumbnail
+            for key in ("title", "name", "description"):
+                candidate = node.get(key)
+                if isinstance(candidate, str) and candidate.strip():
+                    title = candidate.strip()[:180]
+                    break
+            for key in (
+                "contentThumbnail", "thumbnail", "thumbnailUrl", "thumbnail_url",
+                "previewImage", "preview_image", "imageUrl", "image_url", "coverUrl",
+            ):
+                candidate = node.get(key)
+                if isinstance(candidate, str) and candidate.startswith("https://"):
+                    thumbnail = candidate
+                    break
+
+            for key, child in node.items():
+                if isinstance(child, str) and (key.lower() in {
+                    "url", "shareurl", "share_url", "clipurl", "clip_url",
+                    "permalink", "link", "href", "canonicalurl",
+                } or "/games/" in child):
+                    results.append({"url": child, "title": title, "thumbnail": thumbnail})
+                else:
+                    walk(child, title, thumbnail)
+        elif isinstance(node, list):
+            for child in node:
+                walk(child, inherited_title, inherited_thumbnail)
+        elif isinstance(node, str) and ("/games/" in node or r"\/games\/" in node):
+            # Some API responses serialize nested state as a JSON string.
+            normalized_node = node.replace(r"\/", "/")
+            for match in re.findall(
+                r"(?:https://(?:www\.)?medal\.tv)?/games/[^\s\"'<>\\]+?/(?:clip|clips)/[A-Za-z0-9_-]+",
+                normalized_node,
+            ):
+                results.append({"url": match if match.startswith("https://") else "https://medal.tv" + match,
+                                "title": inherited_title, "thumbnail": inherited_thumbnail})
+
+    walk(value)
+    return results
+
+
 async def _scrape_profile(username: str) -> list[dict[str, str]]:
     if async_playwright is None:
         raise HTTPException(
@@ -76,7 +123,44 @@ async def _scrape_profile(username: str) -> list[dict[str, str]]:
     profile_url = f"https://medal.tv/u/{username}"
     found: list[dict[str, str]] = []
     seen: set[str] = set()
+    api_candidates: list[dict[str, str]] = []
+    captured_json = 0
+    captured_responses = 0
+    response_tasks: set[asyncio.Task] = set()
     stage = "playwright_start"
+
+    def add_candidates(rows: list[dict[str, str]]) -> None:
+        for row in rows:
+            clip = _clean_clip(row)
+            if clip and clip["url"] not in seen:
+                seen.add(clip["url"])
+                found.append(clip)
+                if len(found) >= MAX_CLIPS:
+                    return
+
+    async def capture_response(response: Any) -> None:
+        nonlocal captured_json, captured_responses
+        try:
+            request_url = response.url
+            if not ("medal.tv" in request_url or "medal" in request_url.lower()):
+                return
+            captured_responses += 1
+            content_type = (response.headers.get("content-type") or "").lower()
+            if "json" not in content_type:
+                return
+            body = await response.text()
+            if not body or len(body) > 8_000_000:
+                return
+            captured_json += 1
+            try:
+                import json
+                payload = json.loads(body)
+            except Exception:
+                payload = body
+            api_candidates.extend(_urls_from_payload(payload))
+        except Exception:
+            # Individual analytics/stream responses may disappear while the page closes.
+            return
 
     # Serialize Chromium startup to avoid multiple simultaneous browser processes
     # on the small Render instance.
@@ -95,76 +179,113 @@ async def _scrape_profile(username: str) -> list[dict[str, str]]:
                 )
                 try:
                     stage = "browser_context"
-                    page = await browser.new_page(
-                        viewport={"width": 1365, "height": 900},
+                    context = await browser.new_context(
+                        viewport={"width": 1440, "height": 1100},
                         user_agent=(
                             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                             "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
                         ),
+                        locale="en-US",
                     )
+                    page = await context.new_page()
+                    def schedule_response_capture(response: Any) -> None:
+                        task = asyncio.create_task(capture_response(response))
+                        response_tasks.add(task)
+                        task.add_done_callback(response_tasks.discard)
+
+                    page.on("response", schedule_response_capture)
+
                     stage = "medal_navigation"
-                    response = await page.goto(profile_url, wait_until="domcontentloaded", timeout=35000)
-                    logger.info("Medal profile navigation for %s: status=%s url=%s", username, getattr(response, "status", None), page.url)
+                    response = await page.goto(profile_url, wait_until="domcontentloaded", timeout=45000)
+                    logger.info(
+                        "Medal profile navigation for %s: status=%s url=%s",
+                        username, getattr(response, "status", None), page.url,
+                    )
                     try:
-                        await page.wait_for_load_state("networkidle", timeout=10000)
+                        await page.wait_for_load_state("networkidle", timeout=12000)
                     except PlaywrightTimeoutError:
                         pass
-                    await page.wait_for_timeout(3500)
 
-                    # Profile clips may be lazy-loaded below the fold.
-                    for _ in range(4):
-                        await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-                        await page.wait_for_timeout(900)
+                    # Give the profile's client application time to request its feed.
+                    await page.wait_for_timeout(7000)
 
-                    stage = "clip_extraction"
+                    # Scroll in viewport-sized increments to trigger lazy-loaded feed pages.
+                    for _ in range(7):
+                        await page.evaluate("window.scrollBy(0, Math.max(window.innerHeight * 0.85, 600))")
+                        await page.wait_for_timeout(1100)
+                        if len(found) >= MAX_CLIPS:
+                            break
+
+                    # Let asynchronous response handlers finish before inspecting the DOM.
+                    if response_tasks:
+                        await asyncio.gather(*list(response_tasks), return_exceptions=True)
+                    await page.wait_for_timeout(300)
+                    stage = "api_payload_extraction"
+                    add_candidates(api_candidates)
+
+                    stage = "dom_extraction"
                     rows = await page.evaluate(r"""() => {
                       const out = [];
-                      const anchors = Array.from(document.querySelectorAll('a[href]'));
-                      for (const a of anchors) {
-                        let u;
-                        try { u = new URL(a.href, location.href); } catch (_) { continue; }
-                        if (!/(^|\/)games\/[^/]+\/(clip|clips)\/[A-Za-z0-9_-]+\/?$/.test(u.pathname)) continue;
-                        const card = a.closest('article, [data-testid], [class*="clip"], [class*="Clip"]') || a;
-                        const img = card.querySelector('img');
-                        const titleNode = card.querySelector('[title], h1, h2, h3, [class*="title"], [class*="Title"]');
-                        const title = (a.getAttribute('aria-label') || a.title ||
-                          (titleNode && (titleNode.getAttribute('title') || titleNode.innerText)) ||
-                          (img && img.alt) || card.innerText || '').trim();
-                        const thumbnail = img ? (img.currentSrc || img.src ||
-                          img.getAttribute('data-src') || img.getAttribute('data-original') || '') : '';
-                        out.push({url: u.href, title, thumbnail});
+                      const re = /(?:^|\/)games\/[^/]+\/(?:clip|clips)\/[A-Za-z0-9_-]+\/?$/i;
+                      const nodes = Array.from(document.querySelectorAll(
+                        'a[href], [data-href], [data-url], [data-clip-url], [data-testid], [data-clip-id]'
+                      ));
+                      for (const el of nodes) {
+                        const candidates = [
+                          el.href, el.getAttribute('href'), el.getAttribute('data-href'),
+                          el.getAttribute('data-url'), el.getAttribute('data-clip-url')
+                        ].filter(Boolean);
+                        for (const raw of candidates) {
+                          let u;
+                          try { u = new URL(raw, location.href); } catch (_) { continue; }
+                          if (!re.test(u.pathname)) continue;
+                          const card = el.closest('article, [data-testid], [class*="clip"], [class*="Clip"]') || el;
+                          const img = card.querySelector('img');
+                          const titleNode = card.querySelector('[title], h1, h2, h3, [class*="title"], [class*="Title"]');
+                          const title = (el.getAttribute('aria-label') || el.title ||
+                            (titleNode && (titleNode.getAttribute('title') || titleNode.innerText)) ||
+                            (img && img.alt) || card.innerText || '').trim();
+                          const thumbnail = img ? (img.currentSrc || img.src ||
+                            img.getAttribute('data-src') || img.getAttribute('data-original') || '') : '';
+                          out.push({url: u.href, title, thumbnail});
+                        }
+                      }
+                      // Search rendered HTML too: some feed cards keep the URL in serialized state.
+                      const html = document.documentElement.innerHTML;
+                      const matches = html.match(/(?:https?:\\?\/\\?\/(?:www\\?\.)?medal\\?\.tv)?\\?\/games\\?\/[^\s"'<>\\\\]+?\\?\/(?:clip|clips)\\?\/[A-Za-z0-9_-]+/gi) || [];
+                      for (const raw of matches) {
+                        const normalized = raw.replace(/\\\//g, '/');
+                        out.push({url: normalized.startsWith('http') ? normalized : 'https://medal.tv' + normalized,
+                                  title: 'Klip Medal', thumbnail: ''});
                       }
                       return out;
                     }""")
+                    add_candidates(rows)
 
-                    for row in rows:
-                        clip = _clean_clip(row)
-                        if clip and clip["url"] not in seen:
-                            seen.add(clip["url"])
-                            found.append(clip)
+                    # Final fallback: extract URLs from all inline application state scripts.
+                    if len(found) < MAX_CLIPS:
+                        scripts = await page.locator("script").all_text_contents()
+                        for script_text in scripts:
+                            if "/games/" not in script_text:
+                                continue
+                            add_candidates(_urls_from_payload(script_text))
                             if len(found) >= MAX_CLIPS:
                                 break
 
-                    # Some layouts expose clip URLs in rendered markup but not as
-                    # ordinary anchors; use a conservative URL-only fallback.
-                    if not found:
-                        html = await page.content()
-                        for match in re.findall(
-                            r'https?://(?:www\.)?medal\.tv/games/[^\s"<>]+?/(?:clip|clips)/[A-Za-z0-9_-]+',
-                            html,
-                        ):
-                            clip = _clean_clip({"url": match, "title": "Klip Medal"})
-                            if clip and clip["url"] not in seen:
-                                seen.add(clip["url"])
-                                found.append(clip)
-                                if len(found) >= MAX_CLIPS:
-                                    break
+                    logger.info(
+                        "Medal extraction for %s: clips=%d api_json=%d responses=%d api_candidates=%d page_title=%r",
+                        username, len(found), captured_json, captured_responses,
+                        len(api_candidates), await page.title(),
+                    )
                 finally:
                     await browser.close()
         except HTTPException:
             raise
         except Exception as exc:
-            logger.exception("Medal profile scrape failed for %s at stage=%s: %s: %s", username, stage, type(exc).__name__, str(exc)[:1200])
+            logger.exception(
+                "Medal profile scrape failed for %s at stage=%s: %s: %s",
+                username, stage, type(exc).__name__, str(exc)[:1200],
+            )
             raise HTTPException(
                 status_code=502,
                 detail="Nie udało się odczytać publicznego profilu Medal. Profil może być niedostępny lub Medal zmienił stronę.",
