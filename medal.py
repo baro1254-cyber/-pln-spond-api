@@ -73,12 +73,14 @@ async def _scrape_profile(username: str) -> list[dict[str, str]]:
     profile_url = f"https://medal.tv/u/{username}"
     found: list[dict[str, str]] = []
     seen: set[str] = set()
+    stage = "playwright_start"
 
     # Serialize Chromium startup to avoid multiple simultaneous browser processes
     # on the small Render instance.
     async with _BROWSER_LOCK:
         try:
             async with async_playwright() as playwright:
+                stage = "chromium_launch"
                 browser = await playwright.chromium.launch(
                     headless=True,
                     args=[
@@ -89,6 +91,7 @@ async def _scrape_profile(username: str) -> list[dict[str, str]]:
                     ],
                 )
                 try:
+                    stage = "browser_context"
                     page = await browser.new_page(
                         viewport={"width": 1365, "height": 900},
                         user_agent=(
@@ -96,7 +99,9 @@ async def _scrape_profile(username: str) -> list[dict[str, str]]:
                             "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
                         ),
                     )
-                    await page.goto(profile_url, wait_until="domcontentloaded", timeout=35000)
+                    stage = "medal_navigation"
+                    response = await page.goto(profile_url, wait_until="domcontentloaded", timeout=35000)
+                    logger.info("Medal profile navigation for %s: status=%s url=%s", username, getattr(response, "status", None), page.url)
                     try:
                         await page.wait_for_load_state("networkidle", timeout=10000)
                     except PlaywrightTimeoutError:
@@ -108,6 +113,7 @@ async def _scrape_profile(username: str) -> list[dict[str, str]]:
                         await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
                         await page.wait_for_timeout(900)
 
+                    stage = "clip_extraction"
                     rows = await page.evaluate(r"""() => {
                       const out = [];
                       const anchors = Array.from(document.querySelectorAll('a[href]'));
@@ -155,7 +161,7 @@ async def _scrape_profile(username: str) -> list[dict[str, str]]:
         except HTTPException:
             raise
         except Exception as exc:
-            logger.warning("Medal profile scrape failed for %s: %s", username, type(exc).__name__)
+            logger.exception("Medal profile scrape failed for %s at stage=%s: %s: %s", username, stage, type(exc).__name__, str(exc)[:1200])
             raise HTTPException(
                 status_code=502,
                 detail="Nie udało się odczytać publicznego profilu Medal. Profil może być niedostępny lub Medal zmienił stronę.",
