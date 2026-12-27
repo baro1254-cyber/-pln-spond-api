@@ -304,7 +304,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="PLN Spond API",
     description="Prywatny most API pomiędzy WordPress PLN a kontem Spond.",
-    version="0.4.0",
+    version="0.5.0",
     lifespan=lifespan,
 )
 
@@ -312,6 +312,10 @@ app = FastAPI(
 # token, without modifying Spond or Steam handlers.
 from training import router as training_router
 app.include_router(training_router)
+
+# PLN Medal.tv profile importer. Uses the same PLN_API_TOKEN as Spond/Steam.
+from medal import router as medal_router
+app.include_router(medal_router)
 
 
 @app.get("/")

@@ -140,3 +140,18 @@ Aby zakończona sesja CS2 tworzyła zgłoszenie w PLN Academy, ustaw w Render zm
 `https://TWOJA-DOMENA/wp-json/pln-training/v1/submit-session`
 
 Bridge WordPress musi mieć ten sam prywatny klucz co `PLN_TRAINING_TOKEN` w Render. Klucz jest przesyłany wyłącznie nagłówkiem `X-PLN-Training-Key`. Dla `approval_mode=self` zadanie zostanie oznaczone jako `approved`; dla `approval` powstanie zgłoszenie `submitted` do akceptacji trenera. Id sesji jest deduplikowane po UUID. Brak konfiguracji callbacku nie blokuje zapisu sesji w PostgreSQL.
+
+
+## PLN Medal.tv – automatyczny import klipów z profilu
+
+Moduł `medal.py` udostępnia endpoint:
+- `GET /medal/profile-clips/{username}` – odczytuje do 20 publicznych klipów z profilu `https://medal.tv/u/{username}`.
+- Opcjonalny parametr `?refresh=true` pomija lokalny cache.
+- Wymaga tego samego nagłówka `X-PLN-Token` i zmiennej `PLN_API_TOKEN`, które są już używane przez Spond i Steam. Nie dodawaj osobnego tokenu ani nowej usługi Render.
+- Wyniki są cache'owane domyślnie przez 15 minut (`MEDAL_PROFILE_CACHE_TTL`).
+- Moduł używa Playwright/Chromium, ponieważ lista klipów Medal jest renderowana po stronie przeglądarki.
+
+### Wdrożenie Medal
+`requirements.txt` zawiera zależność Playwright, a `render.yaml` instaluje Chromium w istniejącym buildzie. Po pushu do GitHub Render powinien automatycznie wykonać deploy. Po udanym deployu endpoint można sprawdzić w `/docs`; wywołanie wymaga nagłówka `X-PLN-Token`.
+
+Uwaga: importer odczytuje wyłącznie klipy publicznie widoczne na profilu. Medal może zmienić strukturę strony lub ograniczyć automatyczne odczyty; w takim przypadku endpoint zwróci błąd zamiast tworzyć fikcyjne wyniki.
