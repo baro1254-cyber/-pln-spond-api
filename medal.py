@@ -114,11 +114,9 @@ def _urls_from_payload(value: Any) -> list[dict[str, str]]:
 
 
 async def _scrape_profile(username: str) -> list[dict[str, str]]:
+    """Read the public Videos feed, including lazy-loaded pages, within a bounded time."""
     if async_playwright is None:
-        raise HTTPException(
-            status_code=503,
-            detail="Moduł Playwright nie jest zainstalowany. Sprawdź buildCommand Render.",
-        )
+        raise HTTPException(status_code=503, detail="Moduł Playwright nie jest zainstalowany. Sprawdź buildCommand Render.")
 
     profile_url = f"https://medal.tv/u/{username}"
     found: list[dict[str, str]] = []
@@ -142,7 +140,7 @@ async def _scrape_profile(username: str) -> list[dict[str, str]]:
         nonlocal captured_json, captured_responses
         try:
             request_url = response.url
-            if not ("medal.tv" in request_url or "medal" in request_url.lower()):
+            if "medal.tv" not in request_url and "medal" not in request_url.lower():
                 return
             captured_responses += 1
             content_type = (response.headers.get("content-type") or "").lower()
@@ -159,181 +157,182 @@ async def _scrape_profile(username: str) -> list[dict[str, str]]:
                 payload = body
             api_candidates.extend(_urls_from_payload(payload))
         except Exception:
-            # Individual analytics/stream responses may disappear while the page closes.
             return
 
-    # Serialize Chromium startup to avoid multiple simultaneous browser processes
-    # on the small Render instance.
     async with _BROWSER_LOCK:
+        browser = None
         try:
             async with async_playwright() as playwright:
                 stage = "chromium_launch"
                 browser = await playwright.chromium.launch(
                     headless=True,
-                    args=[
-                        "--no-sandbox",
-                        "--disable-dev-shm-usage",
-                        "--disable-gpu",
-                        "--no-zygote",
-                    ],
+                    args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--no-zygote"],
                 )
+                stage = "browser_context"
+                context = await browser.new_context(
+                    viewport={"width": 1440, "height": 1100},
+                    user_agent=("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                                "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"),
+                    locale="en-US",
+                )
+                page = await context.new_page()
+                # Avoid waiting on heavy media; clip metadata and thumbnail URLs are in API/DOM data.
+                async def filter_heavy_assets(route: Any) -> None:
+                    if route.request.resource_type in {"media", "font"}:
+                        await route.abort()
+                    else:
+                        await route.continue_()
+                await page.route("**/*", filter_heavy_assets)
+
+                def schedule_response_capture(response: Any) -> None:
+                    task = asyncio.create_task(capture_response(response))
+                    response_tasks.add(task)
+                    task.add_done_callback(response_tasks.discard)
+                page.on("response", schedule_response_capture)
+
+                stage = "medal_navigation"
+                response = await page.goto(profile_url, wait_until="domcontentloaded", timeout=20000)
+                logger.info("Medal profile navigation for %s: status=%s url=%s", username,
+                            getattr(response, "status", None), page.url)
+                await page.wait_for_timeout(2400)
+
+                # The Videos control is rendered as a tab/link/button depending on viewport.
+                # Find it by accessible text first, then inspect hrefs and click the matching node.
+                stage = "videos_tab_navigation"
+                videos_tab_clicked = False
                 try:
-                    stage = "browser_context"
-                    context = await browser.new_context(
-                        viewport={"width": 1440, "height": 1100},
-                        user_agent=(
-                            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                            "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-                        ),
-                        locale="en-US",
-                    )
-                    page = await context.new_page()
-                    def schedule_response_capture(response: Any) -> None:
-                        task = asyncio.create_task(capture_response(response))
-                        response_tasks.add(task)
-                        task.add_done_callback(response_tasks.discard)
+                    videos_tab_clicked = await page.evaluate(r"""() => {
+                      const visible = (el) => {
+                        const r = el.getBoundingClientRect();
+                        const s = getComputedStyle(el);
+                        return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+                      };
+                      const nodes = Array.from(document.querySelectorAll(
+                        'a,button,[role="tab"],[role="button"],[role="link"],[aria-label],[data-testid]'
+                      ));
+                      const norm = (v) => (v || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                      const target = nodes.find((el) => {
+                        if (!visible(el)) return false;
+                        const label = norm(el.innerText || el.textContent || el.getAttribute('aria-label') || el.getAttribute('title'));
+                        const href = el.getAttribute('href') || '';
+                        return label === 'videos' || /^videos\s*\(\d+\)$/.test(label) || label === 'clips' || /\/(?:videos|clips)(?:[/?#]|$)/i.test(href);
+                      });
+                      if (!target) return false;
+                      target.click();
+                      return true;
+                    }""")
+                except Exception as exc:
+                    logger.debug("Medal Videos DOM click failed for %s: %s", username, str(exc)[:200])
 
-                    page.on("response", schedule_response_capture)
+                if not videos_tab_clicked:
+                    # Playwright's text locator also sees accessible text nested inside buttons.
+                    for label in ("Videos", "Clips"):
+                        try:
+                            locator = page.get_by_text(label, exact=True).last
+                            if await locator.count() and await locator.is_visible():
+                                await locator.click(timeout=2500)
+                                videos_tab_clicked = True
+                                break
+                        except Exception:
+                            pass
 
-                    stage = "medal_navigation"
-                    response = await page.goto(profile_url, wait_until="domcontentloaded", timeout=45000)
-                    logger.info(
-                        "Medal profile navigation for %s: status=%s url=%s",
-                        username, getattr(response, "status", None), page.url,
-                    )
+                if videos_tab_clicked:
+                    logger.info("Medal Videos tab activated for %s.", username)
+                    await page.wait_for_timeout(1800)
+                else:
+                    logger.warning("Medal Videos tab control not detected for %s; scraping visible profile feed and API data.", username)
+
+                # Keep collecting response JSON while scrolling the page AND its nested feed container.
+                stage = "videos_feed_scroll"
+                for _ in range(8):
+                    await page.evaluate(r"""() => {
+                      const candidates = [document.scrollingElement, ...document.querySelectorAll('*')];
+                      let best = null, bestScore = 0;
+                      for (const el of candidates) {
+                        if (!el) continue;
+                        const max = el.scrollHeight - el.clientHeight;
+                        if (max < 160) continue;
+                        const score = max * Math.max(1, el.clientWidth);
+                        if (score > bestScore) { best = el; bestScore = score; }
+                      }
+                      if (best) best.scrollTop = Math.min(best.scrollTop + Math.max(best.clientHeight * 0.82, 650), best.scrollHeight);
+                      window.scrollBy(0, Math.max(window.innerHeight * 0.7, 500));
+                    }""")
+                    await page.wait_for_timeout(550)
+                    add_candidates(api_candidates)
+                    if len(found) >= MAX_CLIPS:
+                        break
+
+                # Allow response listeners to finish, but never let one slow API response stall the request.
+                if response_tasks:
                     try:
-                        await page.wait_for_load_state("networkidle", timeout=12000)
-                    except PlaywrightTimeoutError:
+                        await asyncio.wait_for(asyncio.gather(*list(response_tasks), return_exceptions=True), timeout=1.5)
+                    except asyncio.TimeoutError:
+                        pass
+                add_candidates(api_candidates)
+
+                stage = "dom_extraction"
+                rows = await page.evaluate(r"""() => {
+                  const out = [];
+                  const re = /(?:^|\/)games\/[^/]+\/(?:clip|clips)\/[A-Za-z0-9_-]+\/?$/i;
+                  const nodes = Array.from(document.querySelectorAll('a[href],[data-href],[data-url],[data-clip-url],[data-clip-id]'));
+                  for (const el of nodes) {
+                    const rawValues = [el.href, el.getAttribute('href'), el.getAttribute('data-href'),
+                      el.getAttribute('data-url'), el.getAttribute('data-clip-url')].filter(Boolean);
+                    for (const raw of rawValues) {
+                      let u; try { u = new URL(raw, location.href); } catch (_) { continue; }
+                      if (!re.test(u.pathname)) continue;
+                      const card = el.closest('article,[data-testid],[class*="clip"],[class*="Clip"]') || el;
+                      const img = card.querySelector('img');
+                      const titleNode = card.querySelector('[title],h1,h2,h3,[class*="title"],[class*="Title"]');
+                      out.push({url:u.href, title:(el.getAttribute('aria-label') || el.title ||
+                        (titleNode && (titleNode.getAttribute('title') || titleNode.innerText)) ||
+                        (img && img.alt) || card.innerText || '').trim(),
+                        thumbnail:img ? (img.currentSrc || img.src || img.getAttribute('data-src') || '') : ''});
+                    }
+                  }
+                  const html = document.documentElement.innerHTML.replace(/\\\//g, '/');
+                  const matches = html.match(/(?:https?:\/\/(?:www\.)?medal\.tv)?\/games\/[^\s"'<>]+?\/(?:clip|clips)\/[A-Za-z0-9_-]+/gi) || [];
+                  for (const raw of matches) {
+                    const normalized = raw;
+                    out.push({url:normalized.startsWith('http') ? normalized : 'https://medal.tv' + normalized,
+                      title:'Klip Medal',thumbnail:''});
+                  }
+                  return out;
+                }""")
+                add_candidates(rows)
+
+                # Inline Next/React state can contain feed items not represented as links.
+                if len(found) < MAX_CLIPS:
+                    try:
+                        scripts = await page.locator("script").all_text_contents(timeout=2500)
+                        for script_text in scripts:
+                            if "/games/" in script_text:
+                                add_candidates(_urls_from_payload(script_text))
+                                if len(found) >= MAX_CLIPS:
+                                    break
+                    except Exception:
                         pass
 
-                    # Medal's profile home page is not the clip listing. The public
-                    # clips are loaded from the dedicated Videos tab, so activate it
-                    # before scrolling and collecting API/DOM data.
-                    await page.wait_for_timeout(4500)
-                    videos_tab_clicked = False
-                    try:
-                        videos_tab_clicked = await page.evaluate(r"""() => {
-                          const visible = (el) => {
-                            const r = el.getBoundingClientRect();
-                            const s = getComputedStyle(el);
-                            return r.width > 0 && r.height > 0 &&
-                              s.visibility !== 'hidden' && s.display !== 'none';
-                          };
-                          const candidates = Array.from(document.querySelectorAll(
-                            'a[href], button, [role="tab"], [role="button"], [role="link"]'
-                          ));
-                          const target = candidates.find((el) => {
-                            if (!visible(el)) return false;
-                            const label = (el.innerText || el.textContent ||
-                              el.getAttribute('aria-label') || el.getAttribute('title') || '')
-                              .replace(/\s+/g, ' ').trim();
-                            const href = el.getAttribute('href') || '';
-                            return /^videos(?:\s*\(.*\))?$/i.test(label) ||
-                              /\/(?:videos|clips)(?:[/?#]|$)/i.test(href);
-                          });
-                          if (!target) return false;
-                          target.click();
-                          return true;
-                        }""")
-                        if videos_tab_clicked:
-                            logger.info("Medal Videos tab activated for %s.", username)
-                            try:
-                                await page.wait_for_load_state("networkidle", timeout=12000)
-                            except PlaywrightTimeoutError:
-                                pass
-                            await page.wait_for_timeout(7000)
-                        else:
-                            logger.warning(
-                                "Medal Videos tab not found for %s; continuing with current profile view.",
-                                username,
-                            )
-                    except Exception as tab_exc:
-                        logger.warning(
-                            "Could not activate Medal Videos tab for %s: %s",
-                            username, str(tab_exc)[:300],
-                        )
-
-                    # Scroll in viewport-sized increments to trigger lazy-loaded clip cards.
-                    for _ in range(7):
-                        await page.evaluate("window.scrollBy(0, Math.max(window.innerHeight * 0.85, 600))")
-                        await page.wait_for_timeout(1100)
-                        if len(found) >= MAX_CLIPS:
-                            break
-
-                    # Let asynchronous response handlers finish before inspecting the DOM.
-                    if response_tasks:
-                        await asyncio.gather(*list(response_tasks), return_exceptions=True)
-                    await page.wait_for_timeout(300)
-                    stage = "api_payload_extraction"
-                    add_candidates(api_candidates)
-
-                    stage = "dom_extraction"
-                    rows = await page.evaluate(r"""() => {
-                      const out = [];
-                      const re = /(?:^|\/)games\/[^/]+\/(?:clip|clips)\/[A-Za-z0-9_-]+\/?$/i;
-                      const nodes = Array.from(document.querySelectorAll(
-                        'a[href], [data-href], [data-url], [data-clip-url], [data-testid], [data-clip-id]'
-                      ));
-                      for (const el of nodes) {
-                        const candidates = [
-                          el.href, el.getAttribute('href'), el.getAttribute('data-href'),
-                          el.getAttribute('data-url'), el.getAttribute('data-clip-url')
-                        ].filter(Boolean);
-                        for (const raw of candidates) {
-                          let u;
-                          try { u = new URL(raw, location.href); } catch (_) { continue; }
-                          if (!re.test(u.pathname)) continue;
-                          const card = el.closest('article, [data-testid], [class*="clip"], [class*="Clip"]') || el;
-                          const img = card.querySelector('img');
-                          const titleNode = card.querySelector('[title], h1, h2, h3, [class*="title"], [class*="Title"]');
-                          const title = (el.getAttribute('aria-label') || el.title ||
-                            (titleNode && (titleNode.getAttribute('title') || titleNode.innerText)) ||
-                            (img && img.alt) || card.innerText || '').trim();
-                          const thumbnail = img ? (img.currentSrc || img.src ||
-                            img.getAttribute('data-src') || img.getAttribute('data-original') || '') : '';
-                          out.push({url: u.href, title, thumbnail});
-                        }
-                      }
-                      // Search rendered HTML too: some feed cards keep the URL in serialized state.
-                      const html = document.documentElement.innerHTML;
-                      const matches = html.match(/(?:https?:\\?\/\\?\/(?:www\\?\.)?medal\\?\.tv)?\\?\/games\\?\/[^\s"'<>\\\\]+?\\?\/(?:clip|clips)\\?\/[A-Za-z0-9_-]+/gi) || [];
-                      for (const raw of matches) {
-                        const normalized = raw.replace(/\\\//g, '/');
-                        out.push({url: normalized.startsWith('http') ? normalized : 'https://medal.tv' + normalized,
-                                  title: 'Klip Medal', thumbnail: ''});
-                      }
-                      return out;
-                    }""")
-                    add_candidates(rows)
-
-                    # Final fallback: extract URLs from all inline application state scripts.
-                    if len(found) < MAX_CLIPS:
-                        scripts = await page.locator("script").all_text_contents()
-                        for script_text in scripts:
-                            if "/games/" not in script_text:
-                                continue
-                            add_candidates(_urls_from_payload(script_text))
-                            if len(found) >= MAX_CLIPS:
-                                break
-
-                    logger.info(
-                        "Medal extraction for %s: videos_tab=%s clips=%d api_json=%d responses=%d api_candidates=%d page_url=%s page_title=%r",
-                        username, videos_tab_clicked, len(found), captured_json, captured_responses,
-                        len(api_candidates), page.url, await page.title(),
-                    )
-                finally:
-                    await browser.close()
+                logger.info(
+                    "Medal extraction for %s: videos_tab=%s clips=%d api_json=%d responses=%d api_candidates=%d page_url=%s page_title=%r",
+                    username, videos_tab_clicked, len(found), captured_json, captured_responses,
+                    len(api_candidates), page.url, await page.title(),
+                )
+                await context.close()
         except HTTPException:
             raise
         except Exception as exc:
-            logger.exception(
-                "Medal profile scrape failed for %s at stage=%s: %s: %s",
-                username, stage, type(exc).__name__, str(exc)[:1200],
-            )
-            raise HTTPException(
-                status_code=502,
-                detail="Nie udało się odczytać publicznego profilu Medal. Profil może być niedostępny lub Medal zmienił stronę.",
-            ) from exc
+            logger.exception("Medal profile scrape failed for %s at stage=%s: %s: %s",
+                             username, stage, type(exc).__name__, str(exc)[:1000])
+            raise HTTPException(status_code=502,
+                                detail="Nie udało się odczytać publicznego profilu Medal. Spróbuj ponownie za chwilę.") from exc
+        finally:
+            if browser is not None:
+                try:
+                    await browser.close()
+                except Exception:
+                    pass
 
     return found[:MAX_CLIPS]
 
@@ -342,13 +341,9 @@ async def _scrape_profile(username: str) -> list[dict[str, str]]:
 async def medal_profile_clips(
     username: str,
     x_pln_token: str | None = Header(default=None, alias="X-PLN-Token"),
-    refresh: bool = Query(default=True),
+    refresh: bool = Query(default=False),
 ):
-    """Return up to 20 newest publicly visible clips from a Medal profile.
-
-    Refresh by default so the PLN button always sees newly published clips;
-    callers may explicitly pass refresh=false to use the short-lived cache.
-    """
+    """Return up to 20 newest publicly visible clips from a Medal profile."""
     _require_token(x_pln_token)
     username = username.strip()
     if not _USERNAME_RE.fullmatch(username):
