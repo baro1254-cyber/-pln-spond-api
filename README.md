@@ -155,3 +155,15 @@ Moduł `medal.py` udostępnia endpoint:
 `requirements.txt` zawiera zależność Playwright, a `render.yaml` instaluje Chromium w istniejącym buildzie. Po pushu do GitHub Render powinien automatycznie wykonać deploy. Po udanym deployu endpoint można sprawdzić w `/docs`; wywołanie wymaga nagłówka `X-PLN-Token`.
 
 Uwaga: importer odczytuje wyłącznie klipy publicznie widoczne na profilu. Medal może zmienić strukturę strony lub ograniczyć automatyczne odczyty; w takim przypadku endpoint zwróci błąd zamiast tworzyć fikcyjne wyniki.
+
+
+## Medal.tv — instalacja Chromium na Render
+
+Moduł Medal używa Playwright w trybie headless. Build instaluje same binaria Chromium
+poleceniem `python -m playwright install chromium`. Celowo nie używamy `--with-deps`,
+ponieważ ta opcja próbuje instalować pakiety systemowe przez apt/su i może kończyć się
+błędem uprawnień na natywnym środowisku Render.
+
+Jeśli po udanym buildzie log uruchomienia zgłosi brak bibliotek współdzielonych
+Chromium, należy przełączyć usługę na Docker runtime z obrazem Playwright zawierającym
+zależności systemowe; nie należy przywracać `--with-deps` do buildCommand.
