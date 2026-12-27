@@ -342,9 +342,13 @@ async def _scrape_profile(username: str) -> list[dict[str, str]]:
 async def medal_profile_clips(
     username: str,
     x_pln_token: str | None = Header(default=None, alias="X-PLN-Token"),
-    refresh: bool = Query(default=False),
+    refresh: bool = Query(default=True),
 ):
-    """Return up to 20 newest publicly visible clips from a Medal profile."""
+    """Return up to 20 newest publicly visible clips from a Medal profile.
+
+    Refresh by default so the PLN button always sees newly published clips;
+    callers may explicitly pass refresh=false to use the short-lived cache.
+    """
     _require_token(x_pln_token)
     username = username.strip()
     if not _USERNAME_RE.fullmatch(username):
